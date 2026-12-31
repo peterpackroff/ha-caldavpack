@@ -44,6 +44,7 @@ class FakeICloud:
         self.password = "abcd-efgh-ijkl-mnop"
         self.calendars: dict[str, FakeCalendar] = {}
         self.log: list[tuple[str, str]] = []
+        self._faults: list[tuple[str, str | None, bool, int, bool]] = []
         self._etag = 0
         self._runner: web.AppRunner | None = None
         self.port = 0
@@ -75,6 +76,30 @@ class FakeICloud:
 
     def count(self, method: str) -> int:
         return sum(1 for m, _ in self.log if m == method)
+
+    def fail(
+        self,
+        method: str,
+        uid: str | None = None,
+        status: int = 500,
+        *,
+        new: bool = False,
+        saved: bool = False,
+    ) -> None:
+        """Answer the next such request for an event file with an error.
+
+        `uid` None means any file, `new` only a file that is not on the server yet. With
+        `saved` the change is carried out all the same, as when only the answer gets lost.
+        """
+        self._faults.append((method, f"{uid}.ics" if uid else None, new, status, saved))
+
+    def _fault(self, method: str, filename: str, exists: bool) -> tuple[int, bool] | None:
+        for fault in self._faults:
+            wanted_method, wanted_file, new, status, saved = fault
+            if wanted_method == method and wanted_file in (None, filename) and not (new and exists):
+                self._faults.remove(fault)
+                return status, saved
+        return None
 
     # --- server -------------------------------------------------------------------------------
 
@@ -127,6 +152,9 @@ class FakeICloud:
         if calendar is None:
             return web.Response(status=404)
         filename = match.group(2)
+        fault = self._fault(method, filename, filename in calendar.events)
+        if fault and not fault[1]:
+            return web.Response(status=fault[0])
         if method == "GET":
             if filename not in calendar.events:
                 return web.Response(status=404)
@@ -147,10 +175,12 @@ class FakeICloud:
                     return web.Response(status=404)
                 del calendar.events[filename]
                 calendar.ctag += 1
-                return web.Response(status=204)
+                return web.Response(status=fault[0] if fault else 204)
             self._etag += 1
             calendar.events[filename] = (f'"{self._etag}"', (await request.read()).decode())
             calendar.ctag += 1
+            if fault:
+                return web.Response(status=fault[0])
             return web.Response(
                 status=204 if existing else 201, headers={"ETag": f'"{self._etag}"'}
             )

@@ -37,6 +37,24 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Also in strings.json and translations/ (exceptions → split_half_saved).
+SPLIT_HALF_SAVED = (
+    "The change was only partly saved, so the events from this date on may now appear twice. "
+    "Nothing was lost. Check the calendar: if they appear twice, delete the old ones from "
+    'this date on ("This and all future events").'
+)
+
+
+def _refused(error: ICloudError) -> bool:
+    """A clear no from the server: the write was certainly not carried out.
+
+    Anything else (a timeout, a server error) may have been saved all the same.
+    """
+    return isinstance(
+        error,
+        ICloudAuthError | ICloudConflictError | ICloudNotFoundError | ICloudPermissionError,
+    )
+
 
 @dataclasses.dataclass
 class CalendarState:
@@ -264,18 +282,77 @@ class ICloudCoordinator(DataUpdateCoordinator[dict[str, CalendarState]]):
 
         async def action() -> None:
             changed = [resource.url]
-            await self.client.async_put(
-                resource.url, ics.serialise(calendar), etag=resource.etag or None
-            )
+            new_url = None
             if successor is not None:
+                # The new series first. If it cannot be created, nothing has changed; the other
+                # way round a failure would leave the old series cut short and its future
+                # events gone.
                 new_url = f"{state.info.url}{ics.calendar_uid(successor)}.ics"
-                await self.client.async_put(new_url, ics.serialise(successor), create=True)
+                try:
+                    await self.client.async_put(new_url, ics.serialise(successor), create=True)
+                except ICloudError as err:
+                    if not _refused(err):
+                        await self._take_back(new_url)
+                    raise
                 changed.append(new_url)
+            try:
+                await self.client.async_put(
+                    resource.url, ics.serialise(calendar), etag=resource.etag or None
+                )
+            except ICloudError as err:
+                if new_url is None or not await self._settle_split(
+                    resource, calendar, new_url, err
+                ):
+                    raise
             await self._reload_resources(key, changed, [])
 
         async with self._lock(key):
             await self._write(key, action)
         self._expire_ctag(key)
+
+    async def _take_back(self, url: str) -> bool:
+        """Delete a file this change created. True when it is certainly not on the server."""
+        try:
+            await self.client.async_delete(url)
+        except ICloudNotFoundError:
+            return True
+        except ICloudError:
+            return False
+        return True
+
+    async def _settle_split(
+        self, resource: Resource, shortened: Calendar, new_url: str, error: ICloudError
+    ) -> bool:
+        """The new series is saved, but saving the shortened old one failed: find out where we are.
+
+        True when the old series was saved after all. False when the new series was taken away
+        again, so that nothing has changed. When neither is certain, both are left in place and
+        the user is told: events that appear twice can be deleted, lost ones cannot be brought
+        back.
+        """
+        untouched = _refused(error)
+        if not untouched:
+            try:
+                current = await self.client.async_get_resource(resource.url)
+            except ICloudError:
+                current = None
+            if current is not None:
+                if resource.etag and current.etag == resource.etag:
+                    untouched = True
+                else:
+                    saved = await self.hass.async_add_executor_job(ics.parse, current.ics)
+                    if saved is not None and ics.same_rule(saved, shortened):
+                        return True
+        if untouched and await self._take_back(new_url):
+            return False
+        _LOGGER.warning(
+            "A series was split in two, but the old part could not be shortened: "
+            "its events may appear twice"
+        )
+        await self.async_request_refresh()
+        raise HomeAssistantError(
+            SPLIT_HALF_SAVED, translation_domain=DOMAIN, translation_key="split_half_saved"
+        ) from error
 
     def _expire_ctag(self, key: str) -> None:
         """Forget the server's change counter so the next check re-downloads this calendar."""

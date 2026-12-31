@@ -1,5 +1,6 @@
 """Run against a real Home Assistant in Docker, with a fake iCloud server. Nothing real is touched."""
 
+import json
 import sys
 import tempfile
 import unittest
@@ -13,11 +14,12 @@ import aiohttp
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from custom_components.icloud_calendar import config_flow, ics
+from custom_components.icloud_calendar import config_flow, coordinator, ics
 from custom_components.icloud_calendar.const import DOMAIN
 from fake_icloud import HOME, FakeICloud, vevent, wrap
 from homeassistant import bootstrap, loader
 from homeassistant.auth.const import GROUP_ID_ADMIN
+from homeassistant.components.calendar import CalendarEvent
 from homeassistant.components.calendar.const import DATA_COMPONENT as CALENDAR_DATA
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
@@ -296,6 +298,38 @@ class ReadingTests(HaCase):
         self.assertEqual(state.state, "on")
         self.assertEqual(state.attributes["message"], "Lige nu")
 
+    async def test_one_event_that_cannot_be_shown_does_not_take_the_calendars_down(self):
+        start = datetime.now(UTC) - timedelta(days=2)
+        fmt = "%Y%m%dT%H%M%SZ"
+        self.server.put(
+            "ellen",
+            "every-hour",
+            wrap(
+                vevent(
+                    "every-hour",
+                    "Hver time",
+                    f"DTSTART:{start.strftime(fmt)}",
+                    f"DTEND:{(start + timedelta(minutes=10)).strftime(fmt)}",
+                    "RRULE:FREQ=HOURLY",
+                )
+            ),
+        )
+        ics._skipped.clear()
+        with self.assertLogs(ics._LOGGER, "WARNING") as logs:
+            entry = await self.ready()
+            self.assertEqual(entry.state, ConfigEntryState.LOADED)
+            for entity_id in ("calendar.ellen", "calendar.familie", "calendar.astrid"):
+                self.assertNotEqual(self.hass.states.get(entity_id).state, "unavailable")
+            names = {e.summary for e in await self.events("calendar.ellen")}
+            self.assertEqual(names, {"Tandlæge", "Ferie", "Svømning", "Kursus"})
+            week = await self.events("calendar.ellen", (start, start + timedelta(days=7)))
+            self.assertNotIn("every-hour", [e.uid for e in week])
+            await entry.runtime_data.async_refresh()
+            self.assertTrue(entry.runtime_data.last_update_success)
+        self.assertEqual(len(logs.records), 1, "said once, not at every check")
+        self.assertIn("every-hour", logs.output[0])
+        self.assertNotIn("Hver time", logs.output[0])
+
     async def test_changes_made_on_another_device_arrive_without_downloading_everything(self):
         await self.ready()
         reports = self.server.count("REPORT")
@@ -549,6 +583,109 @@ class EditingTests(HaCase):
             ],
         )
         self.assertEqual(len({e.uid for e in swims}), 2)
+
+    async def test_this_and_all_future_keeps_deleted_occurrences_deleted(self):
+        await self.ready()
+        await self.delete("swim", recurrence_id="20270309T150000Z")
+        await self.delete("swim", recurrence_id="20270323T150000Z")
+        await self.ws_ok(self.SPLIT)
+        self.assertEqual(
+            await self.swims(),
+            [
+                (2, "16:00", "Svømning"),
+                (16, "16:30", "Svømning (nyt hold)"),
+                (30, "16:30", "Svømning (nyt hold)"),
+            ],
+        )
+
+    SPLIT = {
+        "type": "calendar/event/update",
+        "entity_id": "calendar.ellen",
+        "uid": "swim",
+        "event": {
+            "dtstart": "2027-03-16T16:30:00+01:00",
+            "dtend": "2027-03-16T17:30:00+01:00",
+            "summary": "Svømning (nyt hold)",
+        },
+        "recurrence_id": "20270316T150000Z",
+        "recurrence_range": "THISANDFUTURE",
+    }
+    UNTOUCHED = [(day, "16:00", "Svømning") for day in (2, 9, 16, 23, 30)]
+    DONE = UNTOUCHED[:2] + [(day, "16:30", "Svømning (nyt hold)") for day in (16, 23, 30)]
+
+    async def swims(self, check=True):
+        """(day, time, title) of every swim in March, as Home Assistant shows them."""
+        if check:
+            await self.entry.runtime_data.async_refresh()
+        return sorted(
+            (e.start_datetime_local.day, e.start_datetime_local.strftime("%H:%M"), e.summary)
+            for e in await self.events("calendar.ellen")
+            if e.summary.startswith("Svømning")
+        )
+
+    async def split_fails(self):
+        reply = await self.ws(self.SPLIT)
+        self.assertFalse(reply["success"])
+        await self.hass.async_block_till_done()
+        return reply["error"]["message"]
+
+    async def test_a_split_whose_new_series_cannot_be_saved_changes_nothing(self):
+        await self.ready()
+        before = self.server.ics("ellen", "swim")
+        # The second time the new series is saved and only the answer gets lost.
+        for saved in (False, True):
+            self.server.fail("PUT", new=True, saved=saved)
+            self.assertIn("could not save", await self.split_fails())
+            self.assertEqual(len(self.server.files("ellen")), 4)
+            self.assertEqual(self.server.ics("ellen", "swim"), before, "the series is whole")
+            self.assertEqual(await self.swims(), self.UNTOUCHED)
+
+    async def test_a_split_whose_old_series_cannot_be_shortened_changes_nothing(self):
+        await self.ready()
+        before = self.server.ics("ellen", "swim")
+        self.server.fail("PUT", "swim")
+        self.assertIn("could not save", await self.split_fails())
+        self.assertEqual(len(self.server.files("ellen")), 4, "the new series was taken away")
+        self.assertEqual(self.server.ics("ellen", "swim"), before)
+        self.assertEqual(await self.swims(), self.UNTOUCHED)
+
+    async def test_a_split_of_a_series_changed_on_another_device_changes_nothing(self):
+        await self.ready()
+        text = self.server.ics("ellen", "swim").replace("Svømning", "Svømning (iPhone)")
+        self.server.put("ellen", "swim", text)
+        self.assertIn("changed on another device", await self.split_fails())
+        self.assertEqual(len(self.server.files("ellen")), 4)
+        self.assertEqual(self.server.ics("ellen", "swim"), text)
+        self.assertEqual(
+            await self.swims(), [(day, "16:00", "Svømning (iPhone)") for day in (2, 9, 16, 23, 30)]
+        )
+
+    async def test_a_split_that_was_saved_although_the_answer_got_lost_is_a_success(self):
+        await self.ready()
+        self.server.fail("PUT", "swim", saved=True)
+        await self.ws_ok(self.SPLIT)
+        self.assertEqual(len(self.server.files("ellen")), 5)
+        self.assertEqual(await self.swims(check=False), self.DONE)
+        self.assertEqual(await self.swims(), self.DONE)
+
+    async def test_a_split_that_stays_half_saved_says_so_and_loses_nothing(self):
+        await self.ready()
+        self.server.fail("PUT", "swim")
+        self.server.fail("DELETE")
+        self.assertEqual(await self.split_fails(), coordinator.SPLIT_HALF_SAVED)
+        self.assertEqual(len(self.server.files("ellen")), 5)
+        # Home Assistant shows what is on the server now: the events from the 16th on twice.
+        self.assertEqual(await self.swims(check=False), sorted(self.UNTOUCHED + self.DONE[2:]))
+
+    async def test_a_split_with_an_unknown_outcome_keeps_both_series_and_says_so(self):
+        await self.ready()
+        self.server.fail("PUT", "swim")
+        self.server.fail("GET", "swim")
+        deletes = self.server.count("DELETE")
+        self.assertEqual(await self.split_fails(), coordinator.SPLIT_HALF_SAVED)
+        self.assertEqual(self.server.count("DELETE"), deletes, "nothing is deleted on a guess")
+        self.assertEqual(len(self.server.files("ellen")), 5)
+        self.assertEqual(await self.swims(), sorted(self.UNTOUCHED + self.DONE[2:]))
 
     async def test_this_and_all_future_on_the_first_occurrence_changes_the_whole_series(self):
         await self.ready()
@@ -885,6 +1022,142 @@ class IcsUnitTests(unittest.TestCase):
                 )
             )
             self.assertEqual(ics.occurrences(calendar, date(2027, 3, 1), date(2027, 4, 1)), [])
+
+    def test_an_event_home_assistant_refuses_is_skipped_and_mentioned_once(self):
+        calendar = ics.parse(
+            wrap(
+                vevent(
+                    "four-a-day",
+                    "Hemmelig titel",
+                    "DTSTART:20270301T080000Z",
+                    "DTEND:20270301T081500Z",
+                    "RRULE:FREQ=HOURLY;INTERVAL=6",
+                )
+            )
+        )
+        ics._skipped.clear()
+        with self.assertLogs(ics._LOGGER, "WARNING") as logs:
+            for _ in range(2):
+                self.assertEqual(ics.occurrences(calendar, date(2027, 3, 1), date(2027, 3, 8)), [])
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("four-a-day", logs.output[0])
+        self.assertNotIn("Hemmelig", logs.output[0])
+
+    def test_one_refused_occurrence_leaves_the_rest_of_the_series(self):
+        calendar = ics.parse(
+            wrap(
+                vevent(
+                    "b",
+                    "Hold",
+                    "DTSTART;VALUE=DATE:20270301",
+                    "DTEND;VALUE=DATE:20270302",
+                    "RRULE:FREQ=DAILY;COUNT=3",
+                ),
+                vevent(
+                    "b",
+                    "Hold (ødelagt)",
+                    "RECURRENCE-ID;VALUE=DATE:20270302",
+                    "DTSTART;VALUE=DATE:20270302",
+                    "DTEND;VALUE=DATE:20270303",
+                ),
+            )
+        )
+
+        def picky(**fields):
+            if fields["summary"] == "Hold (ødelagt)":
+                raise HomeAssistantError("Failed to validate CalendarEvent")
+            return CalendarEvent(**fields)
+
+        ics._skipped.clear()
+        with patch.object(ics, "CalendarEvent", picky), self.assertLogs(ics._LOGGER, "WARNING"):
+            found = ics.occurrences(calendar, date(2027, 3, 1), date(2027, 3, 10))
+        self.assertEqual([e.recurrence_id for e in found], ["20270301", "20270303"])
+
+    def test_an_event_that_ends_before_it_starts_does_not_break_reading(self):
+        calendar = ics.parse(
+            wrap(
+                vevent("backwards", "Baglæns", "DTSTART:20270301T100000Z", "DTEND:20270301T090000Z")
+            )
+        )
+        self.assertLessEqual(len(ics.occurrences(calendar, date(2027, 3, 1), date(2027, 3, 8))), 1)
+
+    @staticmethod
+    def starts(calendar):
+        found = ics.occurrences(calendar, date(2027, 3, 1), date(2027, 4, 10))
+        return [e.start_datetime_local.strftime("%d/%m %H:%M") for e in found]
+
+    def test_splitting_a_series_keeps_its_deleted_occurrences_deleted(self):
+        calendar = ics.parse(
+            wrap(
+                vevent(
+                    "c",
+                    "Hold",
+                    f"DTSTART;{CPH}:20270302T160000",
+                    f"DTEND;{CPH}:20270302T170000",
+                    "RRULE:FREQ=WEEKLY;BYDAY=TU",
+                    f"EXDATE;{CPH}:20270309T160000",
+                    # After the clocks went forward, and written in UTC as some devices do.
+                    "EXDATE:20270330T140000Z",
+                )
+            )
+        )
+        # Moved from Tuesdays at 16:00 to Wednesdays at 17:30 from the third occurrence on.
+        successor = ics.update_event(
+            calendar,
+            {"dtstart": at(17, 17, 30), "dtend": at(17, 18, 30), "rrule": "FREQ=WEEKLY;BYDAY=WE"},
+            "20270316T150000Z",
+            ics.THIS_AND_FUTURE,
+        )
+        self.assertEqual(self.starts(calendar), ["02/03 16:00"])
+        self.assertEqual(self.starts(successor), ["17/03 17:30", "24/03 17:30", "07/04 17:30"])
+        text = ics.serialise(successor)
+        self.assertIn("EXDATE;TZID=Europe/Copenhagen:20270331T173000", text)
+        self.assertNotIn("20270309", text, "a date before the new series is not carried along")
+
+    def test_splitting_an_all_day_series_keeps_its_deleted_days_deleted(self):
+        def series():
+            return ics.parse(
+                wrap(
+                    vevent(
+                        "d",
+                        "Vagt",
+                        "DTSTART;VALUE=DATE:20270301",
+                        "DTEND;VALUE=DATE:20270302",
+                        "RRULE:FREQ=DAILY;COUNT=8",
+                        "EXDATE;VALUE=DATE:20270302",
+                        "EXDATE;VALUE=DATE:20270306",
+                    )
+                )
+            )
+
+        calendar = series()
+        successor = ics.update_event(
+            calendar,
+            {"dtstart": date(2027, 3, 4), "dtend": date(2027, 3, 5), "summary": "Vagt (ny)"},
+            "20270304",
+            ics.THIS_AND_FUTURE,
+        )
+        self.assertEqual(self.starts(calendar), ["01/03 00:00", "03/03 00:00"])
+        self.assertEqual(
+            self.starts(successor), ["04/03 00:00", "05/03 00:00", "07/03 00:00", "08/03 00:00"]
+        )
+        self.assertIn("EXDATE;VALUE=DATE:20270302", ics.serialise(calendar))
+        self.assertIn("EXDATE;VALUE=DATE:20270306", ics.serialise(successor))
+        # The same when the days become timed events.
+        successor = ics.update_event(
+            series(), {"dtstart": at(4, 9), "dtend": at(4, 10)}, "20270304", ics.THIS_AND_FUTURE
+        )
+        self.assertEqual(
+            self.starts(successor), ["04/03 09:00", "05/03 09:00", "07/03 09:00", "08/03 09:00"]
+        )
+
+    def test_the_half_saved_message_is_the_same_in_the_code_and_the_translations(self):
+        folder = Path(coordinator.__file__).parent
+        for name in ("strings.json", "translations/en.json", "translations/da.json"):
+            texts = json.loads((folder / name).read_text(encoding="utf-8"))["exceptions"]
+            if not name.endswith("da.json"):
+                self.assertEqual(texts["split_half_saved"]["message"], coordinator.SPLIT_HALF_SAVED)
+            self.assertTrue(texts["split_half_saved"]["message"])
 
 
 if __name__ == "__main__":

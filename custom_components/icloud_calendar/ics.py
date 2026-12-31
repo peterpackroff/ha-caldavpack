@@ -109,6 +109,11 @@ def _rrule_text(component: Event | None) -> str | None:
     return rule.to_ical().decode()
 
 
+def same_rule(first: Calendar, second: Calendar) -> bool:
+    """Whether two versions of a series repeat, and end, in the same way."""
+    return _rrule_text(_split(first)[0]) == _rrule_text(_split(second)[0])
+
+
 def _times(component: Event) -> tuple[Moment, Moment]:
     start = component.decoded("dtstart")
     if component.get("dtend") is not None:
@@ -144,8 +149,27 @@ def _too_dense(calendar: Calendar) -> bool:
     return False
 
 
+_skipped: set[str] = set()  # events already mentioned in the log as left out
+
+
+def _skip(calendar: Calendar) -> None:
+    """Say once that an event is left out. Never its title or anything else it contains."""
+    uid = calendar_uid(calendar) or ""
+    if uid not in _skipped:
+        _skipped.add(uid)
+        _LOGGER.warning(
+            "Skipping an event that Home Assistant cannot show, for example because it "
+            "repeats more often than daily: %s",
+            uid,
+        )
+    _LOGGER.debug("Why the event was skipped", exc_info=True)
+
+
 def occurrences(calendar: Calendar, start: Moment, end: Moment) -> list[CalendarEvent]:
-    """Every occurrence of the events in one file that touches [start, end)."""
+    """Every occurrence of the events in one file that touches [start, end).
+
+    An occurrence that Home Assistant refuses is left out instead of failing the whole update.
+    """
     master, overrides = _split(calendar)
     rrule = _rrule_text(master)
     # Only real series get a recurrence id; the expander stamps one on every occurrence it
@@ -167,24 +191,28 @@ def occurrences(calendar: Calendar, start: Moment, end: Moment) -> list[Calendar
             event_start, event_end = _times(component)
         except Exception:  # noqa: BLE001
             continue
-        recurrence_id = None
-        if is_series:
-            original = component.get("recurrence-id")
-            recurrence_id = format_recurrence_id(
-                component.decoded("recurrence-id") if original is not None else event_start
+        try:
+            recurrence_id = None
+            if is_series:
+                original = component.get("recurrence-id")
+                recurrence_id = format_recurrence_id(
+                    component.decoded("recurrence-id") if original is not None else event_start
+                )
+            # CalendarEvent checks itself and raises, for example on FREQ=HOURLY.
+            events.append(
+                CalendarEvent(
+                    start=event_start,
+                    end=event_end,
+                    summary=_text(component, "summary") or "",
+                    description=_text(component, "description"),
+                    location=_text(component, "location"),
+                    uid=_text(component, "uid"),
+                    recurrence_id=recurrence_id,
+                    rrule=rrule if is_series else None,
+                )
             )
-        events.append(
-            CalendarEvent(
-                start=event_start,
-                end=event_end,
-                summary=_text(component, "summary") or "",
-                description=_text(component, "description"),
-                location=_text(component, "location"),
-                uid=_text(component, "uid"),
-                recurrence_id=recurrence_id,
-                rrule=rrule if is_series else None,
-            )
-        )
+        except Exception:  # noqa: BLE001 - one faulty event must not take every calendar down
+            _skip(calendar)
     return events
 
 
@@ -294,8 +322,54 @@ def _truncate(calendar: Calendar, master: Event, overrides: list[Event], rid: Mo
         for entry in exdates if isinstance(exdates, list) else [exdates]:
             for value in entry.dts:
                 if moment_key(value.dt) < key:  # type: ignore[operator]
-                    master.add("exdate", value.dt)
+                    _add_exdate(master, value.dt)
     _touch(master)
+
+
+def _exdates(component: Event) -> list[Moment]:
+    """The occurrences of a series that were deleted one by one."""
+    entries = component.get("exdate")
+    if entries is None:
+        return []
+    return [
+        value.dt
+        for entry in (entries if isinstance(entries, list) else [entries])
+        for value in entry.dts
+    ]
+
+
+def _add_exdate(component: Event, value: Moment) -> None:
+    """Mark one occurrence as deleted. A whole day has to say so, or it is read as a time."""
+    component.add("exdate", value, parameters={"VALUE": "DATE"} if _is_date(value) else None)
+
+
+def _on_or_after(value: Moment, rid: Moment) -> bool:
+    first, second = moment_key(value), moment_key(rid)
+    if _is_date(first) != _is_date(second):  # a date among times: compare the days
+        first = first if _is_date(first) else first.date()  # type: ignore[union-attr]
+        second = second if _is_date(second) else second.date()  # type: ignore[union-attr]
+    return first >= second  # type: ignore[operator]
+
+
+def _day_in(value: Moment, zone: Any) -> date:
+    """The calendar day of `value` as a clock in `zone` shows it."""
+    if _is_date(value):
+        return value  # type: ignore[return-value]
+    return _as_utc(value).astimezone(zone).date()  # type: ignore[arg-type]
+
+
+def _moved(value: Moment, old_start: Moment, new_start: Moment) -> Moment:
+    """Where the occurrence at `value` is after its series moved from `old_start` to `new_start`.
+
+    It moves by whole days and takes over the new time of day, so the result is exactly the
+    start of an occurrence of the moved series: EXDATE only removes what it matches exactly.
+    """
+    zone = getattr(old_start, "tzinfo", None) or dt_util.get_default_time_zone()
+    new_day = new_start if _is_date(new_start) else new_start.date()  # type: ignore[union-attr]
+    moved_day = _day_in(value, zone) + (new_day - _day_in(old_start, zone))
+    if _is_date(new_start):
+        return moved_day
+    return datetime.combine(moved_day, new_start.timetz())  # type: ignore[union-attr]
 
 
 def _is_first_occurrence(master: Event, rid: Moment) -> bool:
@@ -397,6 +471,8 @@ def _split_series(
     start, end = _times(master)
     # The edited occurrence defines the new series' start unless the form says otherwise.
     anchor_start = rid if _is_date(start) else _as_utc(rid).astimezone(start.tzinfo)  # type: ignore[union-attr]
+    # Occurrences that were deleted one by one stay deleted in the new series.
+    deleted = [value for value in _exdates(successor_master) if _on_or_after(value, rid)]
     successor_master.pop("exdate", None)
     successor_master.pop("recurrence-id", None)
     _replace(successor_master, "uid", new_uid)
@@ -413,6 +489,9 @@ def _split_series(
     successor_master.pop("sequence", None)
     _apply_fields(successor_master, fields, recurring_override=False)
     successor_master.pop("sequence", None)
+    new_start = successor_master.decoded("dtstart")
+    for value in deleted:
+        _add_exdate(successor_master, _moved(value, anchor_start, new_start))
     successor.add_component(successor_master)
     for override in successor_overrides:
         _replace(override, "uid", new_uid)
