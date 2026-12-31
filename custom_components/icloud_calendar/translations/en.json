@@ -103,5 +103,10 @@
       "name": "Refresh",
       "description": "Checks iCloud now instead of waiting for the next check."
     }
+  },
+  "exceptions": {
+    "split_half_saved": {
+      "message": "The change was only partly saved, so the events from this date on may now appear twice. Nothing was lost. Check the calendar: if they appear twice, delete the old ones from this date on (\"This and all future events\")."
+    }
   }
 }

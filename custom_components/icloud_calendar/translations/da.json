@@ -103,5 +103,10 @@
       "name": "Opdater",
       "description": "Tjekker iCloud nu i stedet for at vente på næste tjek."
     }
+  },
+  "exceptions": {
+    "split_half_saved": {
+      "message": "Ændringen blev kun delvist gemt, så aftalerne fra denne dato og frem kan nu stå dobbelt. Intet er gået tabt. Tjek kalenderen: står de dobbelt, så slet de gamle fra denne dato og frem («Denne og alle fremtidige begivenheder»)."
+    }
   }
 }
