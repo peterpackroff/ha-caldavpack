@@ -18,6 +18,7 @@ _LOGGER = logging.getLogger(__name__)
 
 THIS_AND_FUTURE = "THISANDFUTURE"
 PRODID = "-//Home Assistant//CalDavPack//EN"
+MAX_PER_DAY = 48  # a series that repeats more often than this is not expanded
 
 type Moment = date | datetime
 
@@ -126,6 +127,23 @@ def _times(component: Event) -> tuple[Moment, Moment]:
 # --- reading ---------------------------------------------------------------------------------
 
 
+def _too_dense(calendar: Calendar) -> bool:
+    """A rule like "every second" would be expanded into millions of events."""
+    for component in calendar.walk("VEVENT"):
+        rules = component.get("rrule") or []
+        for rule in rules if isinstance(rules, list) else [rules]:
+            frequency = str(rule.get("FREQ", [""])[0]).upper()
+            if frequency in ("SECONDLY", "MINUTELY"):
+                return True
+            per_day = 24 if frequency == "HOURLY" else 1
+            for part in ("BYHOUR", "BYMINUTE", "BYSECOND"):
+                if not (part == "BYHOUR" and frequency == "HOURLY"):
+                    per_day *= len(rule.get(part, [])) or 1
+            if per_day > MAX_PER_DAY:
+                return True
+    return False
+
+
 def occurrences(calendar: Calendar, start: Moment, end: Moment) -> list[CalendarEvent]:
     """Every occurrence of the events in one file that touches [start, end)."""
     master, overrides = _split(calendar)
@@ -135,6 +153,9 @@ def occurrences(calendar: Calendar, start: Moment, end: Moment) -> list[Calendar
     is_series = bool(
         overrides or (master is not None and (master.get("rrule") or master.get("rdate")))
     )
+    if _too_dense(calendar):
+        _LOGGER.warning("Skipping an event that repeats too often: %s", calendar_uid(calendar))
+        return []
     try:
         found = recurring_ical_events.of(calendar).between(start, end)
     except Exception:  # noqa: BLE001
@@ -416,6 +437,8 @@ def _remaining_count(master: Event, rid: Moment) -> int | None:
     probe_master.pop("rrule", None)
     probe_master.add("rrule", probe_rule)
     probe.add_component(probe_master)
+    if _too_dense(probe):
+        return None
     start = master.decoded("dtstart")
     begin = start - timedelta(days=1) if _is_date(start) else _as_utc(start) - timedelta(days=1)  # type: ignore[arg-type]
     finish = rid if _is_date(rid) else _as_utc(rid)

@@ -867,6 +867,21 @@ class IcsUnitTests(unittest.TestCase):
         self.assertEqual([e.summary for e in found], ["Hold", "Hold (ændret)", "Hold"])
         self.assertEqual([e.recurrence_id for e in found], ["20270301", "20270302", "20270303"])
 
+    def test_a_series_that_repeats_every_second_is_not_expanded(self):
+        for rule in ("FREQ=SECONDLY", "FREQ=MINUTELY", "FREQ=DAILY;BYHOUR=1,2,3,4,5,6,7;BYMINUTE=0,1,2,3,4,5,6"):
+            calendar = ics.parse(
+                wrap(
+                    vevent(
+                        "dense",
+                        "Tæt",
+                        "DTSTART:20270301T000000Z",
+                        "DTEND:20270301T000001Z",
+                        f"RRULE:{rule}",
+                    )
+                )
+            )
+            self.assertEqual(ics.occurrences(calendar, date(2027, 3, 1), date(2027, 4, 1)), [])
+
 
 if __name__ == "__main__":
     unittest.main()
