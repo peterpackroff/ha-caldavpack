@@ -1,6 +1,6 @@
 # Local verification
 
-## Version 0.1.2
+## Version 2.0
 
 The integration was tested against a real, isolated Home Assistant **2026.12.1** (official stable container, image digest `sha256:fabc5f84d03dec802ed41cf744f6b66440d5b02a93ab5760d30e6b18d0abd630`, Python 3.14). Each test boots a full Home Assistant with the real frontend, HTTP server, WebSocket API, calendar component, auth system and storage. iCloud is replaced by a small fake CalDAV server (`tests/fake_icloud.py`) that behaves like iCloud on the points that matter (login, `current-user-principal` → `calendar-home-set` discovery, per-calendar change counter, ETags, `If-Match`/`If-None-Match`, read-only shared calendars, reminder lists). No real Apple account, calendar or household device is touched.
 
