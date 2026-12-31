@@ -19,6 +19,8 @@ _LOGGER = logging.getLogger(__name__)
 THIS_AND_FUTURE = "THISANDFUTURE"
 PRODID = "-//Home Assistant//CalDavPack//EN"
 MAX_PER_DAY = 48  # a series that repeats more often than this is not expanded
+MAX_STEPS = 50_000  # nor one that takes more occurrences than this to get from its start to now
+MAX_LISTED = 3_000  # nor an event with more single dates (added, deleted or changed) than this
 
 type Moment = date | datetime
 
@@ -40,6 +42,13 @@ def _as_utc(value: datetime) -> datetime:
 def moment_key(value: Moment) -> date | datetime:
     """Something that compares equal for the same instant, whatever zone it was written in."""
     return value if _is_date(value) else _as_utc(value)  # type: ignore[arg-type]
+
+
+def _day_in(value: Moment, zone: Any) -> date:
+    """The calendar day of `value` as a clock in `zone` shows it."""
+    if _is_date(value):
+        return value  # type: ignore[return-value]
+    return _as_utc(value).astimezone(zone).date()  # type: ignore[arg-type]
 
 
 def format_recurrence_id(value: Moment) -> str:
@@ -70,8 +79,9 @@ def parse(text: str) -> Calendar | None:
     """Parse one `.ics` file; a broken file is skipped instead of breaking the whole calendar."""
     try:
         return Calendar.from_ical(text)
-    except Exception:  # noqa: BLE001 - icalendar raises many kinds of errors
-        _LOGGER.debug("Skipping an event file that could not be read", exc_info=True)
+    except Exception as err:  # noqa: BLE001 - icalendar raises many kinds of errors
+        # Only the kind of error: its text can quote the event.
+        _LOGGER.debug("Skipping an event file that could not be read (%s)", type(err).__name__)
         return None
 
 
@@ -131,38 +141,113 @@ def _times(component: Event) -> tuple[Moment, Moment]:
 
 # --- reading ---------------------------------------------------------------------------------
 
+_DAYS_IN = {"DAILY": 1, "WEEKLY": 7, "MONTHLY": 28, "YEARLY": 365}
 
-def _too_dense(calendar: Calendar) -> bool:
-    """A rule like "every second" would be expanded into millions of events."""
+
+def _rules(component: Event) -> list[Any]:
+    rules = component.get("rrule") or []
+    return [
+        rule for rule in (rules if isinstance(rules, list) else [rules]) if hasattr(rule, "get")
+    ]
+
+
+def _listed(component: Event, name: str) -> list[Any]:
+    """The values of a date list (EXDATE or RDATE): days, times, or periods as (start, end)."""
+    entries = component.get(name)
+    if entries is None:
+        return []
+    return [
+        value.dt
+        for entry in (entries if isinstance(entries, list) else [entries])
+        for value in getattr(entry, "dts", [])
+    ]
+
+
+def _number(rule: Any, part: str) -> int | None:
+    try:
+        return int(rule[part][0]) if part in rule else None
+    except TypeError, ValueError, IndexError:
+        return None
+
+
+def _per_day(rule: Any) -> float | None:
+    """At most how many occurrences a day a rule gives. None for "every minute" and the like."""
+    frequency = str((rule.get("FREQ") or [""])[0]).upper()
+    if frequency in ("SECONDLY", "MINUTELY"):
+        return None
+    times = 1
+    for part in ("BYHOUR", "BYMINUTE", "BYSECOND"):
+        if not (part == "BYHOUR" and frequency == "HOURLY"):
+            times *= len(rule.get(part, [])) or 1
+    if frequency == "HOURLY":
+        return 24 * times
+    # A rule can pick several days out of each week, month or year, but never more than all.
+    by_day, by_month_day = len(rule.get("BYDAY", [])), len(rule.get("BYMONTHDAY", []))
+    if frequency == "WEEKLY":
+        picked = by_day or 1
+    elif frequency == "MONTHLY":
+        picked = by_month_day + 5 * by_day or 1
+    elif frequency == "YEARLY":
+        pickers = by_day or by_month_day or rule.get("BYYEARDAY") or rule.get("BYWEEKNO")
+        picked = 365 if pickers else len(rule.get("BYMONTH", [])) or 1
+    else:
+        picked = 1
+    return min(picked / _DAYS_IN.get(frequency, 1), 1) * times
+
+
+def _steps(rule: Any, per_day: float, start: Moment, until: Moment) -> float:
+    """About how many occurrences have to be gone through from `start` to reach `until`."""
+    last = rule.get("UNTIL", [None])[0]
+    if last is not None and _day_in(last, UTC) < _day_in(until, UTC):
+        until = last
+    steps = (_day_in(until, UTC) - _day_in(start, UTC)).days * per_day
+    steps /= max(_number(rule, "INTERVAL") or 1, 1)
+    count = _number(rule, "COUNT")
+    return steps if count is None else min(steps, count)
+
+
+def _too_heavy(calendar: Calendar, until: Moment) -> str | None:
+    """Why an event would take too long to work out, if it would.
+
+    A rule like "every second" would be expanded into millions of events; a series that began
+    in the year 1 has to be followed all the way to today; and every single date in a very
+    long list is looked at each time.
+    """
+    listed = 0
     for component in calendar.walk("VEVENT"):
-        rules = component.get("rrule") or []
-        for rule in rules if isinstance(rules, list) else [rules]:
-            frequency = str(rule.get("FREQ", [""])[0]).upper()
-            if frequency in ("SECONDLY", "MINUTELY"):
-                return True
-            per_day = 24 if frequency == "HOURLY" else 1
-            for part in ("BYHOUR", "BYMINUTE", "BYSECOND"):
-                if not (part == "BYHOUR" and frequency == "HOURLY"):
-                    per_day *= len(rule.get(part, [])) or 1
-            if per_day > MAX_PER_DAY:
-                return True
-    return False
-
-
-_skipped: set[str] = set()  # events already mentioned in the log as left out
-
-
-def _skip(calendar: Calendar) -> None:
-    """Say once that an event is left out. Never its title or anything else it contains."""
-    uid = calendar_uid(calendar) or ""
-    if uid not in _skipped:
-        _skipped.add(uid)
-        _LOGGER.warning(
-            "Skipping an event that Home Assistant cannot show, for example because it "
-            "repeats more often than daily: %s",
-            uid,
+        listed += (component.get("recurrence-id") is not None) + sum(
+            len(_listed(component, name)) for name in ("rdate", "exdate")
         )
-    _LOGGER.debug("Why the event was skipped", exc_info=True)
+        for rule in _rules(component):
+            per_day = _per_day(rule)
+            if per_day is None or per_day > MAX_PER_DAY:
+                return "that repeats too often"
+            try:
+                steps = _steps(rule, per_day, component.decoded("dtstart"), until)
+            except Exception:  # noqa: BLE001 - a broken start or end: the expander decides
+                continue
+            if steps > MAX_STEPS:
+                return "whose series started too long ago"
+    return "with too many single dates" if listed > MAX_LISTED else None
+
+
+_mentioned: set[tuple[str, str | None]] = set()  # what the log already has
+
+
+def _mention(calendar: Calendar, reason: str, detail: str = "") -> None:
+    """Say that an event is left out: once for each reason, never with its title.
+
+    Which event it is (the UID) only goes to the debug log, once for each event.
+    """
+    if len(_mentioned) > 10_000:
+        _mentioned.clear()
+    if (reason, None) not in _mentioned:
+        _mentioned.add((reason, None))
+        _LOGGER.warning("Skipping an event %s (more of them are not mentioned again)", reason)
+    uid = calendar_uid(calendar) or ""
+    if (reason, uid) not in _mentioned:
+        _mentioned.add((reason, uid))
+        _LOGGER.debug("Skipping the event with UID %s, an event %s %s", uid, reason, detail)
 
 
 def occurrences(calendar: Calendar, start: Moment, end: Moment) -> list[CalendarEvent]:
@@ -174,16 +259,14 @@ def occurrences(calendar: Calendar, start: Moment, end: Moment) -> list[Calendar
     rrule = _rrule_text(master)
     # Only real series get a recurrence id; the expander stamps one on every occurrence it
     # returns, also on single events.
-    is_series = bool(
-        overrides or (master is not None and (master.get("rrule") or master.get("rdate")))
-    )
-    if _too_dense(calendar):
-        _LOGGER.warning("Skipping an event that repeats too often: %s", calendar_uid(calendar))
+    is_series = bool(overrides or _is_series(master))
+    if reason := _too_heavy(calendar, start):
+        _mention(calendar, reason)
         return []
     try:
         found = recurring_ical_events.of(calendar).between(start, end)
-    except Exception:  # noqa: BLE001
-        _LOGGER.debug("Could not expand an event", exc_info=True)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Could not expand an event (%s)", type(err).__name__)
         return []
     events: list[CalendarEvent] = []
     for component in found:
@@ -211,8 +294,13 @@ def occurrences(calendar: Calendar, start: Moment, end: Moment) -> list[Calendar
                     rrule=rrule if is_series else None,
                 )
             )
-        except Exception:  # noqa: BLE001 - one faulty event must not take every calendar down
-            _skip(calendar)
+        except Exception as err:  # noqa: BLE001 - one faulty event must not take every calendar down
+            _mention(
+                calendar,
+                "that Home Assistant cannot show, for example because it repeats more often "
+                "than daily",
+                f"({type(err).__name__})",
+            )
     return events
 
 
@@ -224,8 +312,8 @@ def _finish(calendar: Calendar) -> str:
     if hasattr(calendar, "add_missing_timezones"):
         try:
             calendar.add_missing_timezones()
-        except Exception:  # noqa: BLE001
-            _LOGGER.debug("Could not add time zone definitions", exc_info=True)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Could not add time zone definitions (%s)", type(err).__name__)
     return calendar.to_ical().decode()
 
 
@@ -256,8 +344,14 @@ def _apply_fields(component: Event, fields: dict[str, Any], *, recurring_overrid
         if name in fields:
             _replace(component, name, fields[name])
     if "dtstart" in fields:
+        length = None
+        if "dtend" not in fields and component.get("dtend") is not None:
+            # A new start without a new end keeps the old length.
+            start, end = _times(component)
+            length = end - start  # type: ignore[operator]
         _replace(component, "dtstart", fields["dtstart"])
-        # A new start without a new end keeps the old length.
+        if length is not None:
+            _replace(component, "dtend", fields["dtstart"] + length)
     if "dtend" in fields:
         component.pop("duration", None)
         _replace(component, "dtend", fields["dtend"])
@@ -296,51 +390,27 @@ def _remove_from_calendar(calendar: Calendar, component: Event) -> None:
     calendar.subcomponents = [c for c in calendar.subcomponents if c is not component]
 
 
-def _until_before(master: Event, rid: Moment) -> Moment:
-    """The last moment a series that stops before `rid` may still have an occurrence on."""
-    if _is_date(master.decoded("dtstart")):
-        return (rid if _is_date(rid) else _as_utc(rid).date()) - timedelta(days=1)  # type: ignore[operator, arg-type]
-    return _as_utc(rid) - timedelta(seconds=1)  # type: ignore[arg-type]
+def _first(value: Any) -> Moment:
+    """The moment a listed value starts at: a period is a pair."""
+    return value[0] if isinstance(value, tuple) else value
 
 
-def _truncate(calendar: Calendar, master: Event, overrides: list[Event], rid: Moment) -> None:
-    """Make a series end just before the occurrence `rid`."""
-    rule = master.get("rrule")
-    rule = rule[0] if isinstance(rule, list) else rule
-    if rule is not None:
-        rule.pop("COUNT", None)
-        rule["UNTIL"] = [_until_before(master, rid)]
-        master.pop("rrule", None)
-        master.add("rrule", rule)
-    key = moment_key(rid)
-    for override in overrides:
-        if moment_key(override.decoded("recurrence-id")) >= key:  # type: ignore[operator]
-            _remove_from_calendar(calendar, override)
-    exdates = master.get("exdate")
-    if exdates is not None:
-        master.pop("exdate", None)
-        for entry in exdates if isinstance(exdates, list) else [exdates]:
-            for value in entry.dts:
-                if moment_key(value.dt) < key:  # type: ignore[operator]
-                    _add_exdate(master, value.dt)
-    _touch(master)
-
-
-def _exdates(component: Event) -> list[Moment]:
-    """The occurrences of a series that were deleted one by one."""
-    entries = component.get("exdate")
-    if entries is None:
-        return []
-    return [
-        value.dt
-        for entry in (entries if isinstance(entries, list) else [entries])
-        for value in entry.dts
-    ]
+def _set_listed(component: Event, name: str, values: Iterable[Any]) -> None:
+    """Write a date list (EXDATE or RDATE) anew, each value as the kind it is."""
+    component.pop(name, None)
+    for value in values:
+        if isinstance(value, tuple):
+            component.add(name, [value], parameters={"VALUE": "PERIOD"})
+        elif _is_date(value):
+            # A whole day has to say so, or it is read as a time.
+            component.add(name, value, parameters={"VALUE": "DATE"})
+        else:
+            component.add(name, value)
 
 
 def _add_exdate(component: Event, value: Moment) -> None:
-    """Mark one occurrence as deleted. A whole day has to say so, or it is read as a time."""
-    component.add("exdate", value, parameters={"VALUE": "DATE"} if _is_date(value) else None)
+    """Mark one occurrence as deleted."""
+    _set_listed(component, "exdate", [*_listed(component, "exdate"), value])
 
 
 def _on_or_after(value: Moment, rid: Moment) -> bool:
@@ -349,13 +419,6 @@ def _on_or_after(value: Moment, rid: Moment) -> bool:
         first = first if _is_date(first) else first.date()  # type: ignore[union-attr]
         second = second if _is_date(second) else second.date()  # type: ignore[union-attr]
     return first >= second  # type: ignore[operator]
-
-
-def _day_in(value: Moment, zone: Any) -> date:
-    """The calendar day of `value` as a clock in `zone` shows it."""
-    if _is_date(value):
-        return value  # type: ignore[return-value]
-    return _as_utc(value).astimezone(zone).date()  # type: ignore[arg-type]
 
 
 def _moved(value: Moment, old_start: Moment, new_start: Moment) -> Moment:
@@ -372,27 +435,99 @@ def _moved(value: Moment, old_start: Moment, new_start: Moment) -> Moment:
     return datetime.combine(moved_day, new_start.timetz())  # type: ignore[union-attr]
 
 
+def _moved_listed(value: Any, old_start: Moment, new_start: Moment) -> Any:
+    """The same for a value of a date list, which may be a period."""
+    start = _moved(_first(value), old_start, new_start)
+    if not isinstance(value, tuple) or _is_date(start):
+        return start
+    length = value[1] if isinstance(value[1], timedelta) else value[1] - value[0]
+    return (start, length if isinstance(value[1], timedelta) else start + length)
+
+
+def _same_kind(rid: Moment, start: Moment) -> Moment:
+    """`rid` as the series itself writes its occurrences: a day for whole days, else a time."""
+    if _is_date(start):
+        return rid if _is_date(rid) else dt_util.as_local(_as_utc(rid)).date()  # type: ignore[arg-type]
+    if _is_date(rid):
+        # The occurrence on that day, at the time of day of the series.
+        if start.tzinfo is None:  # type: ignore[union-attr]
+            start = start.replace(tzinfo=dt_util.get_default_time_zone())  # type: ignore[union-attr, call-arg]
+        return datetime.combine(rid, start.timetz())  # type: ignore[union-attr]
+    return rid
+
+
+def _is_series(master: Event | None) -> bool:
+    """Repeating by a rule or by a list of dates."""
+    return master is not None and bool(master.get("rrule") or master.get("rdate"))
+
+
+def _until_before(rid: Moment) -> Moment:
+    """The last moment a series that stops before `rid` may still have an occurrence on."""
+    if _is_date(rid):
+        return rid - timedelta(days=1)
+    return _as_utc(rid) - timedelta(seconds=1)  # type: ignore[arg-type]
+
+
+def _truncate(calendar: Calendar, master: Event, overrides: list[Event], rid: Moment) -> None:
+    """Make a series end just before the occurrence `rid`."""
+    rule = master.get("rrule")
+    rule = rule[0] if isinstance(rule, list) else rule
+    if rule is not None:
+        rule.pop("COUNT", None)
+        rule["UNTIL"] = [_until_before(rid)]
+        master.pop("rrule", None)
+        master.add("rrule", rule)
+    for override in overrides:
+        if _on_or_after(override.decoded("recurrence-id"), rid):
+            _remove_from_calendar(calendar, override)
+    # A list of added dates ends there too; deleted dates after the end no longer matter.
+    for name in ("rdate", "exdate"):
+        if values := _listed(master, name):
+            _set_listed(master, name, [v for v in values if not _on_or_after(_first(v), rid)])
+    _touch(master)
+
+
 def _is_first_occurrence(master: Event, rid: Moment) -> bool:
     return moment_key(master.decoded("dtstart")) == moment_key(rid)
+
+
+def _in_series(overrides: list[Event], recurrence_id: str, range_: str | None) -> list[Event]:
+    """The single dates that a change is about, in a file that holds nothing but single dates.
+
+    That is an invitation to some dates of a series that somebody else owns.
+    """
+    rid = _same_kind(parse_recurrence_id(recurrence_id), overrides[0].decoded("recurrence-id"))
+    if range_ == THIS_AND_FUTURE:
+        found = [o for o in overrides if _on_or_after(o.decoded("recurrence-id"), rid)]
+    else:
+        found = [o for o in overrides if moment_key(o.decoded("recurrence-id")) == moment_key(rid)]
+    if not found:
+        raise ValueError("The event has no such date")
+    return found
 
 
 def delete_event(calendar: Calendar, recurrence_id: str | None, range_: str | None) -> bool:
     """Remove an event or some occurrences, in place. True when the whole file must go."""
     master, overrides = _split(calendar)
-    if master is None or not recurrence_id:
+    if not recurrence_id or (master is None and not overrides):
         return True
-    rid = parse_recurrence_id(recurrence_id)
+    if master is None:
+        doomed = _in_series(overrides, recurrence_id, range_)
+        for override in doomed:
+            _remove_from_calendar(calendar, override)
+        return len(doomed) == len(overrides)
+    rid = _same_kind(parse_recurrence_id(recurrence_id), master.decoded("dtstart"))
+    if not _is_series(master) and _find_override(overrides, rid) is None:
+        return True  # a single event: its only occurrence is the event itself
     if range_ == THIS_AND_FUTURE:
         if _is_first_occurrence(master, rid):
             return True
         _truncate(calendar, master, overrides, rid)
         return False
-    if master.get("rrule") is None and _find_override(overrides, rid) is None:
-        return True  # a single event: its only occurrence is the event itself
     if override := _find_override(overrides, rid):
         _remove_from_calendar(calendar, override)
     # The master's own time is the type EXDATE must match.
-    master.add("exdate", rid if _is_date(master.decoded("dtstart")) else _as_utc(rid))  # type: ignore[arg-type]
+    _add_exdate(master, rid if _is_date(rid) else _as_utc(rid))  # type: ignore[arg-type]
     _touch(master)
     return False
 
@@ -409,25 +544,76 @@ def update_event(
     """
     master, overrides = _split(calendar)
     if master is None:
-        raise ValueError("The file has no event")
+        if not overrides:
+            raise ValueError("The file has no event")
+        if recurrence_id:
+            chosen = _in_series(overrides, recurrence_id, None)
+        elif len(overrides) == 1:
+            chosen = overrides
+        else:
+            raise ValueError("The event has several dates and none was chosen")
+        _apply_fields(chosen[0], fields, recurring_override=True)
+        return None
     if not recurrence_id:
+        _change_series(master, overrides, fields)
+        return None
+    rid = _same_kind(parse_recurrence_id(recurrence_id), master.decoded("dtstart"))
+    if not _is_series(master) and _find_override(overrides, rid) is None:
         _apply_fields(master, fields, recurring_override=False)
         return None
-    rid = parse_recurrence_id(recurrence_id)
     if range_ == THIS_AND_FUTURE:
         if _is_first_occurrence(master, rid):
-            _apply_fields(master, fields, recurring_override=False)
+            _change_series(master, overrides, fields)
             return None
         return _split_series(calendar, master, overrides, fields, rid)
-    if master.get("rrule") is None and _find_override(overrides, rid) is None:
-        _apply_fields(master, fields, recurring_override=False)
-        return None
     override = _find_override(overrides, rid)
     if override is None:
         override = _override_from(master, rid)
         calendar.add_component(override)
     _apply_fields(override, fields, recurring_override=True)
     return None
+
+
+def _same_zone(first: Moment, second: Moment) -> bool:
+    zones = [getattr(value, "tzinfo", None) for value in (first, second)]
+    keys = [getattr(zone, "key", None) for zone in zones]
+    return zones[0] is zones[1] or (keys[0] is not None and keys[0] == keys[1])
+
+
+def _change_series(master: Event, overrides: list[Event], fields: dict[str, Any]) -> None:
+    """Change every occurrence of a series (or a single event).
+
+    When the series moves to another day or time, what was deleted, added or changed one date
+    at a time moves along: those exceptions only count while they point exactly at an
+    occurrence, so left behind the deleted ones would come back and the changed ones double.
+    """
+    old_start = _times(master)[0]
+    _apply_fields(master, fields, recurring_override=False)
+    new_start = _times(master)[0]
+    if (
+        _is_date(old_start) == _is_date(new_start)
+        and moment_key(old_start) == moment_key(new_start)
+        and _same_zone(old_start, new_start)
+    ):
+        return
+    for name in ("exdate", "rdate"):
+        if values := _listed(master, name):
+            _set_listed(master, name, [_moved_listed(v, old_start, new_start) for v in values])
+    series_length = _times(master)[1] - new_start  # type: ignore[operator]
+    for override in overrides:
+        old_rid = override.decoded("recurrence-id")
+        new_rid = _moved(old_rid, old_start, new_start)
+        start, end = _times(override)
+        if _is_date(start) == _is_date(old_rid) and moment_key(start) == moment_key(old_rid):
+            # This date was changed but not moved, so it stays at the time of its series. A
+            # date that was moved on its own keeps the time it was given.
+            kept = _is_date(new_rid) == _is_date(old_rid)
+            length = end - start if kept else series_length  # type: ignore[operator]
+            _replace(override, "dtstart", new_rid)
+            override.pop("dtend", None)
+            override.pop("duration", None)
+            _replace(override, "dtend", new_rid + length)
+        _replace(override, "recurrence-id", new_rid)
 
 
 def _override_from(master: Event, rid: Moment) -> Event:
@@ -457,9 +643,7 @@ def _split_series(
     """Stop the old series before `rid` and start a new series there with the new fields."""
     successor_master = copy.deepcopy(master)
     successor_overrides = [
-        copy.deepcopy(o)
-        for o in overrides
-        if moment_key(o.decoded("recurrence-id")) >= moment_key(rid)  # type: ignore[operator]
+        copy.deepcopy(o) for o in overrides if _on_or_after(o.decoded("recurrence-id"), rid)
     ]
     remaining = _remaining_count(master, rid)
     _truncate(calendar, master, overrides, rid)
@@ -471,9 +655,17 @@ def _split_series(
     start, end = _times(master)
     # The edited occurrence defines the new series' start unless the form says otherwise.
     anchor_start = rid if _is_date(start) else _as_utc(rid).astimezone(start.tzinfo)  # type: ignore[union-attr]
-    # Occurrences that were deleted one by one stay deleted in the new series.
-    deleted = [value for value in _exdates(successor_master) if _on_or_after(value, rid)]
-    successor_master.pop("exdate", None)
+    # Dates that were deleted one by one stay deleted in the new series, and added dates stay
+    # added: those from the split on (the split itself is where the new series starts).
+    for name in ("exdate", "rdate"):
+        if values := _listed(successor_master, name):
+            later = [
+                value
+                for value in values
+                if _on_or_after(_first(value), rid)
+                and not (name == "rdate" and moment_key(_first(value)) == moment_key(rid))
+            ]
+            _set_listed(successor_master, name, later)
     successor_master.pop("recurrence-id", None)
     _replace(successor_master, "uid", new_uid)
     _replace(successor_master, "dtstart", anchor_start)
@@ -487,11 +679,10 @@ def _split_series(
         successor_master.pop("rrule", None)
         successor_master.add("rrule", rule)
     successor_master.pop("sequence", None)
-    _apply_fields(successor_master, fields, recurring_override=False)
+    # The new series may start at another day or time than the old one had there: the dates
+    # that were deleted, added or changed one by one after the split move along.
+    _change_series(successor_master, successor_overrides, fields)
     successor_master.pop("sequence", None)
-    new_start = successor_master.decoded("dtstart")
-    for value in deleted:
-        _add_exdate(successor_master, _moved(value, anchor_start, new_start))
     successor.add_component(successor_master)
     for override in successor_overrides:
         _replace(override, "uid", new_uid)
@@ -512,11 +703,11 @@ def _remaining_count(master: Event, rid: Moment) -> int | None:
     probe_rule = probe_master.get("rrule")
     probe_rule = probe_rule[0] if isinstance(probe_rule, list) else probe_rule
     probe_rule.pop("COUNT", None)
-    probe_rule["UNTIL"] = [_until_before(master, rid)]
+    probe_rule["UNTIL"] = [_until_before(rid)]
     probe_master.pop("rrule", None)
     probe_master.add("rrule", probe_rule)
     probe.add_component(probe_master)
-    if _too_dense(probe):
+    if _too_heavy(probe, rid):
         return None
     start = master.decoded("dtstart")
     begin = start - timedelta(days=1) if _is_date(start) else _as_utc(start) - timedelta(days=1)  # type: ignore[arg-type]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import Any
 
@@ -12,6 +13,7 @@ from homeassistant.components.calendar import CalendarEvent
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers import translation
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 from icalendar import Calendar
@@ -32,17 +34,15 @@ from .const import (
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    MAX_RETRY_AFTER,
     UPCOMING_DAYS,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
-# Also in strings.json and translations/ (exceptions → split_half_saved).
-SPLIT_HALF_SAVED = (
-    "The change was only partly saved, so the events from this date on may now appear twice. "
-    "Nothing was lost. Check the calendar: if they appear twice, delete the old ones from "
-    'this date on ("This and all future events").'
-)
+
+class _SplitHalfSaved(ICloudError):
+    """The new series of a split is saved, and the old one may or may not be shortened."""
 
 
 def _refused(error: ICloudError) -> bool:
@@ -56,6 +56,16 @@ def _refused(error: ICloudError) -> bool:
     )
 
 
+def _update_failed(error: ICloudError) -> UpdateFailed:
+    """A failed check. When the server asked for a pause, the next check waits that long."""
+    return UpdateFailed(str(error), retry_after=getattr(error, "retry_after", None))
+
+
+def _event_url(calendar_url: str, uid: str) -> str:
+    """Where a new event file goes. A calendar's address does not always end with a slash."""
+    return f"{calendar_url.rstrip('/')}/{uid}.ics"
+
+
 @dataclasses.dataclass
 class CalendarState:
     """Everything known about one calendar."""
@@ -65,6 +75,7 @@ class CalendarState:
     parsed: dict[str, Calendar]
     uids: dict[str, str]
     upcoming: list[CalendarEvent]
+    failed: bool = False  # the last attempt to read it did not work: shown as unavailable
 
 
 def _parse_resources(
@@ -99,6 +110,32 @@ def compute_upcoming(parsed: dict[str, Calendar]) -> list[CalendarEvent]:
     return found[:200]
 
 
+def _parsed(text: str) -> Calendar:
+    calendar = ics.parse(text)
+    if calendar is None:
+        raise ValueError("The event could not be read")
+    return calendar
+
+
+def _deleted(text: str, recurrence_id: str | None, recurrence_range: str | None) -> str | None:
+    """An event file after a delete. None when the whole file has to go."""
+    calendar = _parsed(text)
+    if ics.delete_event(calendar, recurrence_id, recurrence_range):
+        return None
+    return ics.serialise(calendar)
+
+
+def _updated(
+    text: str, fields: dict[str, Any], recurrence_id: str | None, recurrence_range: str | None
+) -> tuple[Calendar, str, str | None, str | None]:
+    """An event file after a change, and the id and text of the new series if it was split."""
+    calendar = _parsed(text)
+    successor = ics.update_event(calendar, fields, recurrence_id, recurrence_range)
+    if successor is None:
+        return calendar, ics.serialise(calendar), None, None
+    return calendar, ics.serialise(calendar), ics.calendar_uid(successor), ics.serialise(successor)
+
+
 class ICloudCoordinator(DataUpdateCoordinator[dict[str, CalendarState]]):
     """One per Apple ID. Data is keyed by the calendar's path on the server."""
 
@@ -115,17 +152,34 @@ class ICloudCoordinator(DataUpdateCoordinator[dict[str, CalendarState]]):
         )
         self.client = client
         self.all_calendars: list[CalendarInfo] = []
-        self._locks: dict[str, asyncio.Lock] = {}
+        # One lock around reading and writing: a check that began before a change must not
+        # finish after it and bring the old events (and their old version marks) back.
+        self._lock = asyncio.Lock()
+        self._failures = 0
 
     # --- reading ------------------------------------------------------------------------------
 
     async def _async_update_data(self) -> dict[str, CalendarState]:
         try:
+            async with self._lock:
+                result = await self._check()
+        except UpdateFailed as err:
+            self._failures += 1
+            if err.retry_after is None and self._failures > 1 and self.update_interval:
+                # Errors keep coming: wait twice as long before each new try.
+                wait = self.update_interval.total_seconds() * 2 ** min(self._failures - 1, 10)
+                err.retry_after = min(wait, MAX_RETRY_AFTER)
+            raise
+        self._failures = 0
+        return result
+
+    async def _check(self) -> dict[str, CalendarState]:
+        try:
             calendars = await self.client.async_get_calendars()
         except ICloudAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except ICloudError as err:
-            raise UpdateFailed(str(err)) from err
+            raise _update_failed(err) from err
         self.all_calendars = calendars
 
         wanted = set(self.config_entry.options.get(CONF_CALENDARS) or [])
@@ -135,7 +189,7 @@ class ICloudCoordinator(DataUpdateCoordinator[dict[str, CalendarState]]):
             if wanted and info.key not in wanted:
                 continue
             old = previous.get(info.key)
-            if old is not None and info.ctag and old.info.ctag == info.ctag:
+            if old is not None and not old.failed and info.ctag and old.info.ctag == info.ctag:
                 result[info.key] = dataclasses.replace(old, info=info)
                 continue
             try:
@@ -143,9 +197,20 @@ class ICloudCoordinator(DataUpdateCoordinator[dict[str, CalendarState]]):
             except ICloudAuthError as err:
                 raise ConfigEntryAuthFailed(str(err)) from err
             except ICloudError as err:
-                _LOGGER.warning("Could not read calendar %s: %s", info.name, err)
-                if old is not None:
-                    result[info.key] = dataclasses.replace(old, info=info)
+                if getattr(err, "retry_after", None) is not None:
+                    # The server asks for a pause: stop asking, for every calendar.
+                    raise _update_failed(err) from err
+                # The calendar shows as unavailable until it can be read again; what was known
+                # about it is kept, and the next check tries again. No name in the log.
+                if old is None or not old.failed:
+                    _LOGGER.warning(
+                        "Could not read one of the calendars; it is unavailable for now: %s", err
+                    )
+                result[info.key] = (
+                    dataclasses.replace(old, info=info, failed=True)
+                    if old is not None
+                    else CalendarState(info, {}, {}, {}, [], failed=True)
+                )
                 continue
             by_url, parsed, uids = await self.hass.async_add_executor_job(
                 _parse_resources, resources
@@ -173,97 +238,129 @@ class ICloudCoordinator(DataUpdateCoordinator[dict[str, CalendarState]]):
 
     # --- writing ------------------------------------------------------------------------------
 
-    def _lock(self, key: str) -> asyncio.Lock:
-        return self._locks.setdefault(key, asyncio.Lock())
+    async def _error(self, key: str) -> HomeAssistantError:
+        """An error in the language Home Assistant is set to (the texts are in translations/)."""
+        texts = await translation.async_get_translations(
+            self.hass, self.hass.config.language, "exceptions", [DOMAIN]
+        )
+        message = texts.get(f"component.{DOMAIN}.exceptions.{key}.message") or key
+        return HomeAssistantError(message, translation_domain=DOMAIN, translation_key=key)
 
-    def _writable(self, key: str) -> CalendarState:
-        state = (self.data or {}).get(key)
-        if state is None:
-            raise HomeAssistantError("The calendar is not available right now")
-        if not state.info.can_write:
-            raise HomeAssistantError(
-                "This calendar is shared with you as read-only and cannot be changed"
-            )
-        return state
+    async def _edit[T](self, function: Callable[..., T], *args: Any) -> T:
+        """Work out a change outside the event loop. Whatever goes wrong is one normal error."""
+        try:
+            return await self.hass.async_add_executor_job(function, *args)
+        except Exception as err:  # noqa: BLE001 - unexpected dates or content in an event
+            _LOGGER.debug("An event could not be changed (%s)", type(err).__name__)
+            raise await self._error("cannot_change") from err
 
-    async def _write(self, key: str, action: Any) -> None:
+    async def _write(self, key: str, action: Callable[[CalendarState], Awaitable[None]]) -> None:
         """Run a change, turn server errors into messages, and bring the local copy up to date."""
         try:
-            await action()
+            async with self._lock:
+                state = (self.data or {}).get(key)
+                if state is None or state.failed:
+                    raise await self._error("not_available")
+                if not state.info.can_write:
+                    raise await self._error("read_only")
+                await action(state)
+        except _SplitHalfSaved as err:
+            _LOGGER.warning(
+                "A series was split in two, but the old part could not be shortened: "
+                "its events may appear twice"
+            )
+            await self.async_request_refresh()
+            raise await self._error("split_half_saved") from err
         except ICloudConflictError as err:
             await self.async_request_refresh()
-            raise HomeAssistantError(
-                "The event was changed on another device. It has been reloaded: try again."
-            ) from err
+            raise await self._error("changed_elsewhere") from err
         except ICloudNotFoundError as err:
             await self.async_request_refresh()
-            raise HomeAssistantError("The event no longer exists.") from err
+            raise await self._error("event_gone") from err
         except ICloudPermissionError as err:
-            raise HomeAssistantError(
-                "iCloud refused the change: you may only read this calendar."
-            ) from err
+            raise await self._error("refused") from err
         except ICloudError as err:
-            raise HomeAssistantError(f"iCloud could not save the change: {err}") from err
+            _LOGGER.warning("iCloud could not save a change: %s", err)
+            raise await self._error("could_not_save") from err
 
-    async def _reload_resources(self, key: str, changed: list[str], removed: list[str]) -> None:
-        """Fetch the files that changed (and drop those that are gone) without a full download."""
+    async def _current(self, state: CalendarState, uid: str) -> Resource:
+        """The file an event is in, with the version mark that a safe save needs."""
+        url = state.uids.get(uid)
+        if url is None or url not in state.resources:
+            raise await self._error("not_found")
+        resource = state.resources[url]
+        if resource.etag:
+            return resource
+        # Without the mark a save would overwrite whatever another device has changed since.
+        # Read the file again: that gives its mark, and the newest content to change.
+        resource = await self.client.async_get_resource(url)
+        if not resource.etag:
+            raise await self._error("no_version")
+        return resource
+
+    async def _written(self, key: str, written: dict[str, str], removed: list[str]) -> None:
+        """Bring the local copy up to date after a change that the server has accepted.
+
+        The saved files are read back for their new version marks. If that fails the change is
+        saved all the same, so it is no error (a second try would make the event twice): what
+        was sent is kept without a mark, and the next check downloads the calendar again.
+        """
         state = self.data[key]
         resources = dict(state.resources)
         for url in removed:
             resources.pop(url, None)
-        for url in changed:
-            resources[url] = await self.client.async_get_resource(url)
+        for url, text in written.items():
+            try:
+                resources[url] = await self.client.async_get_resource(url)
+            except ICloudError as err:
+                _LOGGER.debug("A saved event could not be read back: %s", err)
+                resources[url] = Resource(url=url, etag="", ics=text)
         by_url, parsed, uids = await self.hass.async_add_executor_job(
             _parse_resources, list(resources.values())
         )
-        # The server's own change counter moved too; leave ours stale on purpose so the next
-        # check downloads the calendar again and also picks up edits from other devices.
-        new_state = CalendarState(state.info, by_url, parsed, uids, [])
+        # The server's own change counter moved too; forget ours so that the next check
+        # downloads the calendar again and also picks up edits from other devices.
+        info = dataclasses.replace(state.info, ctag=None)
+        new_state = CalendarState(info, by_url, parsed, uids, [])
         new_state.upcoming = await self.hass.async_add_executor_job(compute_upcoming, parsed)
         self.async_set_updated_data({**self.data, key: new_state})
 
-    def _resource_for(self, state: CalendarState, uid: str) -> Resource:
-        url = state.uids.get(uid)
-        if url is None or url not in state.resources:
-            raise HomeAssistantError("The event was not found. Reload the calendar and try again.")
-        return state.resources[url]
+    async def _exists(self, url: str) -> bool:
+        try:
+            await self.client.async_get_resource(url)
+        except ICloudError:
+            return False
+        return True
 
     async def async_create_event(self, key: str, fields: dict[str, Any]) -> None:
-        state = self._writable(key)
-        uid, text = ics.new_event(fields)
-        url = f"{state.info.url}{uid}.ics"
+        async def action(state: CalendarState) -> None:
+            uid, text = await self._edit(ics.new_event, fields)
+            url = _event_url(state.info.url, uid)
+            try:
+                await self.client.async_put(url, text, create=True)
+            except ICloudError as err:
+                # No clear refusal (a timeout, a server error): it may have been saved all the
+                # same, and a second try would then make the event twice.
+                if _refused(err) or not await self._exists(url):
+                    raise
+            await self._written(key, {url: text}, [])
 
-        async def action() -> None:
-            await self.client.async_put(url, text, create=True)
-            await self._reload_resources(key, [url], [])
-
-        async with self._lock(key):
-            await self._write(key, action)
-        self._expire_ctag(key)
+        await self._write(key, action)
 
     async def async_delete_event(
         self, key: str, uid: str, recurrence_id: str | None, recurrence_range: str | None
     ) -> None:
-        state = self._writable(key)
-        resource = self._resource_for(state, uid)
-        calendar = ics.parse(resource.ics)
-        if calendar is None:
-            raise HomeAssistantError("The event could not be read")
-        whole = ics.delete_event(calendar, recurrence_id, recurrence_range)
-
-        async def action() -> None:
-            if whole:
-                await self.client.async_delete(resource.url, etag=resource.etag or None)
-                await self._reload_resources(key, [], [resource.url])
+        async def action(state: CalendarState) -> None:
+            resource = await self._current(state, uid)
+            text = await self._edit(_deleted, resource.ics, recurrence_id, recurrence_range)
+            if text is None:
+                await self.client.async_delete(resource.url, etag=resource.etag)
+                await self._written(key, {}, [resource.url])
             else:
-                await self.client.async_put(
-                    resource.url, ics.serialise(calendar), etag=resource.etag or None
-                )
-                await self._reload_resources(key, [resource.url], [])
+                await self.client.async_put(resource.url, text, etag=resource.etag)
+                await self._written(key, {resource.url: text}, [])
 
-        async with self._lock(key):
-            await self._write(key, action)
-        self._expire_ctag(key)
+        await self._write(key, action)
 
     async def async_update_event(
         self,
@@ -273,47 +370,40 @@ class ICloudCoordinator(DataUpdateCoordinator[dict[str, CalendarState]]):
         recurrence_id: str | None,
         recurrence_range: str | None,
     ) -> None:
-        state = self._writable(key)
-        resource = self._resource_for(state, uid)
-        calendar = ics.parse(resource.ics)
-        if calendar is None:
-            raise HomeAssistantError("The event could not be read")
-        successor = ics.update_event(calendar, fields, recurrence_id, recurrence_range)
-
-        async def action() -> None:
-            changed = [resource.url]
+        async def action(state: CalendarState) -> None:
+            resource = await self._current(state, uid)
+            shortened, text, new_uid, new_text = await self._edit(
+                _updated, resource.ics, fields, recurrence_id, recurrence_range
+            )
+            written = {resource.url: text}
             new_url = None
-            if successor is not None:
+            if new_uid is not None and new_text is not None:
                 # The new series first. If it cannot be created, nothing has changed; the other
                 # way round a failure would leave the old series cut short and its future
                 # events gone.
-                new_url = f"{state.info.url}{ics.calendar_uid(successor)}.ics"
+                new_url = _event_url(state.info.url, new_uid)
                 try:
-                    await self.client.async_put(new_url, ics.serialise(successor), create=True)
+                    await self.client.async_put(new_url, new_text, create=True)
                 except ICloudError as err:
                     if not _refused(err):
                         await self._take_back(new_url)
                     raise
-                changed.append(new_url)
+                written[new_url] = new_text
             try:
-                await self.client.async_put(
-                    resource.url, ics.serialise(calendar), etag=resource.etag or None
-                )
+                await self.client.async_put(resource.url, text, etag=resource.etag)
             except ICloudError as err:
                 if new_url is None or not await self._settle_split(
-                    resource, calendar, new_url, err
+                    resource, shortened, new_url, err
                 ):
                     raise
-            await self._reload_resources(key, changed, [])
+            await self._written(key, written, [])
 
-        async with self._lock(key):
-            await self._write(key, action)
-        self._expire_ctag(key)
+        await self._write(key, action)
 
     async def _take_back(self, url: str) -> bool:
         """Delete a file this change created. True when it is certainly not on the server."""
         try:
-            await self.client.async_delete(url)
+            await self.client.async_delete(url, etag=None)
         except ICloudNotFoundError:
             return True
         except ICloudError:
@@ -345,17 +435,4 @@ class ICloudCoordinator(DataUpdateCoordinator[dict[str, CalendarState]]):
                         return True
         if untouched and await self._take_back(new_url):
             return False
-        _LOGGER.warning(
-            "A series was split in two, but the old part could not be shortened: "
-            "its events may appear twice"
-        )
-        await self.async_request_refresh()
-        raise HomeAssistantError(
-            SPLIT_HALF_SAVED, translation_domain=DOMAIN, translation_key="split_half_saved"
-        ) from error
-
-    def _expire_ctag(self, key: str) -> None:
-        """Forget the server's change counter so the next check re-downloads this calendar."""
-        if self.data and key in self.data:
-            state = self.data[key]
-            state.info = dataclasses.replace(state.info, ctag=None)
+        raise _SplitHalfSaved from error

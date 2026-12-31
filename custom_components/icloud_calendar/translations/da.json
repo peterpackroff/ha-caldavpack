@@ -57,7 +57,7 @@
       },
       "profiles": {
         "title": "Kalenderprofiler",
-        "description": "En profil fortæller Home Assistant og dit dashboard, hvad en kalender er, fx en person eller en kategori.\n\n1. Vælg en kalender herunder og tryk på **Submit**. Så udfylder du dens profil.\n2. Gentag for hver kalender, du vil sætte op. Kalendere, der allerede er sat op, viser deres type i parentes, fx *Ellen (person)*.\n3. Når du er færdig, så lad kalenderen stå tom og tryk på **Submit**. Så gemmes alt.",
+        "description": "En profil fortæller Home Assistant og dit dashboard, hvad en kalender er, fx en person eller en kategori.\n\n1. Vælg en kalender herunder og tryk på **Submit**. Så udfylder du dens profil.\n2. Gentag for hver kalender, du vil sætte op. Kalendere, der allerede er sat op, viser deres type i parentes, fx *Ellen (Person)*.\n3. Når du er færdig, så lad kalenderen stå tom og tryk på **Submit**. Så gemmes alt.",
         "data": {
           "calendar": "Kalender"
         },
@@ -101,12 +101,39 @@
   "services": {
     "refresh": {
       "name": "Opdater",
-      "description": "Tjekker iCloud nu i stedet for at vente på næste tjek."
+      "description": "Tjekker iCloud nu i stedet for at vente på næste tjek. Kald, der kommer inden for 10 sekunder af hinanden, samles til ét tjek."
     }
   },
   "exceptions": {
+    "not_available": {
+      "message": "Kalenderen er ikke tilgængelig lige nu."
+    },
+    "read_only": {
+      "message": "Denne kalender er delt med dig som skrivebeskyttet og kan ikke ændres."
+    },
+    "changed_elsewhere": {
+      "message": "Aftalen er blevet ændret på en anden enhed. Den er hentet igen: prøv en gang til."
+    },
+    "event_gone": {
+      "message": "Aftalen findes ikke længere."
+    },
+    "refused": {
+      "message": "iCloud afviste ændringen: du må kun læse denne kalender."
+    },
+    "could_not_save": {
+      "message": "iCloud kunne ikke gemme ændringen. Prøv igen om lidt."
+    },
+    "not_found": {
+      "message": "Aftalen blev ikke fundet. Genindlæs kalenderen, og prøv igen."
+    },
+    "cannot_change": {
+      "message": "Aftalen kunne ikke ændres: den indeholder noget, som CalDavPack ikke forstår."
+    },
+    "no_version": {
+      "message": "Aftalen kunne ikke gemmes sikkert: iCloud oplyste ikke, hvilken version af den der findes nu. Prøv igen om lidt."
+    },
     "split_half_saved": {
-      "message": "Ændringen blev kun delvist gemt, så aftalerne fra denne dato og frem kan nu stå dobbelt. Intet er gået tabt. Tjek kalenderen: står de dobbelt, så slet de gamle fra denne dato og frem («Denne og alle fremtidige begivenheder»)."
+      "message": "Ændringen blev kun delvist gemt, så aftalerne fra denne dato og frem kan nu stå dobbelt. Intet er gået tabt. Tjek kalenderen: står de dobbelt, så slet de gamle fra denne dato og frem («This and all future events»)."
     }
   }
 }

@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from typing import Any
 from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree as ET
 
 import aiohttp
 
-from .const import CALDAV_URL, HISTORY_DAYS
+from .const import CALDAV_URL, HISTORY_DAYS, MAX_RESPONSE_BYTES, MAX_RETRY_AFTER
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,6 +30,8 @@ _NAMESPACES = f'xmlns:d="{NS_D}" xmlns:c="{NS_C}" xmlns:cs="{NS_CS}" xmlns:ic="{
 _XML_HEADERS = {"Content-Type": "application/xml; charset=utf-8"}
 _COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
 _REDIRECTS = (301, 302, 307, 308)
+_BUSY = (429, 503)
+_THIS_MACHINE = ("127.0.0.1", "localhost", "::1")
 
 
 class ICloudError(Exception):
@@ -46,6 +52,14 @@ class ICloudConflictError(ICloudError):
 
 class ICloudNotFoundError(ICloudError):
     """The calendar or event does not exist any more."""
+
+
+class ICloudBusyError(ICloudError):
+    """The server asks to be left alone for a while."""
+
+    def __init__(self, message: str, retry_after: float | None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 def _q(namespace: str, name: str) -> str:
@@ -83,6 +97,28 @@ def _normalise_color(value: str | None) -> str | None:
     return None
 
 
+def _decode(raw: bytes, charset: str | None) -> str:
+    """Bytes that are not valid text become replacement characters instead of an error."""
+    try:
+        return raw.decode(charset or "utf-8", errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def _retry_after(value: str | None) -> float | None:
+    """What a Retry-After header asks for, in seconds: it holds a number or a date."""
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            seconds = (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds()
+        except TypeError, ValueError:
+            return None
+    return min(max(seconds, 0.0), float(MAX_RETRY_AFTER))
+
+
 def _parse_multistatus(text: str) -> list[tuple[str, dict[str, ET.Element]]]:
     """Return (href, properties that the server answered with status 200) per response."""
     try:
@@ -105,6 +141,84 @@ def _parse_multistatus(text: str) -> list[tuple[str, dict[str, ET.Element]]]:
     return out
 
 
+def _href_in(text: str, base: str, namespace: str, name: str) -> str | None:
+    """The address inside one property of a PROPFIND answer."""
+    found = None
+    for _href, props in _parse_multistatus(text):
+        node = props.get(_q(namespace, name))
+        if node is not None and (href := node.findtext(_q(NS_D, "href"))):
+            found = urljoin(base, href.strip())
+    return found
+
+
+def _calendars_in(text: str, home: str) -> list[CalendarInfo]:
+    """The calendars with events (not reminder lists) in the answer to a PROPFIND on the home."""
+    calendars: list[CalendarInfo] = []
+    for href, props in _parse_multistatus(text):
+        kind = props.get(_q(NS_D, "resourcetype"))
+        if kind is None or kind.find(_q(NS_C, "calendar")) is None:
+            continue
+        components = props.get(_q(NS_C, "supported-calendar-component-set"))
+        if (
+            components is not None
+            and len(components)
+            and not any(c.get("name") == "VEVENT" for c in components)
+        ):
+            continue
+        name_node = props.get(_q(NS_D, "displayname"))
+        color_node = props.get(_q(NS_IC, "calendar-color"))
+        ctag_node = props.get(_q(NS_CS, "getctag"))
+        privileges = props.get(_q(NS_D, "current-user-privilege-set"))
+        can_write = True
+        if privileges is not None:
+            granted = {child.tag for privilege in privileges for child in privilege}
+            can_write = bool(
+                granted & {_q(NS_D, "write-content"), _q(NS_D, "write"), _q(NS_D, "all")}
+            )
+        calendars.append(
+            CalendarInfo(
+                url=urljoin(home, href),
+                name=((name_node.text or "").strip() if name_node is not None else "")
+                or "Calendar",
+                color=_normalise_color(color_node.text if color_node is not None else None),
+                ctag=(ctag_node.text or "").strip() if ctag_node is not None else None,
+                can_write=can_write,
+            )
+        )
+    return calendars
+
+
+def _resources_in(text: str, calendar_url: str) -> list[Resource]:
+    """The event files in the answer to a calendar-query REPORT."""
+    resources: list[Resource] = []
+    for href, props in _parse_multistatus(text):
+        data = props.get(_q(NS_C, "calendar-data"))
+        if data is None or not (data.text or "").strip():
+            continue
+        etag_node = props.get(_q(NS_D, "getetag"))
+        resources.append(
+            Resource(
+                url=urljoin(calendar_url, href),
+                etag=(etag_node.text or "").strip() if etag_node is not None else "",
+                ics=data.text or "",
+            )
+        )
+    return resources
+
+
+async def _in_background[T](function: Callable[..., T], *args: Any) -> T:
+    """Read a (possibly very large) answer outside the event loop.
+
+    Whatever is wrong with what the server sent becomes the usual error.
+    """
+    try:
+        return await asyncio.get_running_loop().run_in_executor(None, function, *args)
+    except ICloudError:
+        raise
+    except Exception as err:  # noqa: BLE001 - a broken answer must not surface as a crash
+        raise ICloudError("The server sent something unexpected") from err
+
+
 class ICloudClient:
     """CalDAV over aiohttp with Apple ID + app-specific password."""
 
@@ -119,18 +233,45 @@ class ICloudClient:
         token = base64.b64encode(f"{apple_id}:{app_password}".encode()).decode()
         self._auth = f"Basic {token}"
         self._server = server.rstrip("/")
-        self._server_host = urlsplit(self._server).hostname
+        parts = urlsplit(self._server)
+        self._server_host = parts.hostname
+        # Only the tests' stand-in for iCloud, on this machine itself, may be reached without
+        # encryption.
+        self._plain_origin = (
+            (parts.hostname, parts.port)
+            if parts.scheme == "http" and parts.hostname in _THIS_MACHINE
+            else None
+        )
         self._home: str | None = None
 
     # --- plumbing -----------------------------------------------------------------------------
 
     def _trusted(self, url: str) -> bool:
-        """The password is only ever sent to the configured server and Apple's own hosts."""
-        parts = urlsplit(url)
-        host = parts.hostname or ""
-        return host == self._server_host or (
-            parts.scheme == "https" and host.endswith(".icloud.com")
-        )
+        """The password only goes out encrypted, to the configured server and Apple's own hosts."""
+        try:
+            parts = urlsplit(url)
+            host = parts.hostname or ""
+            port = parts.port
+        except ValueError:
+            return False
+        if parts.scheme == "https":
+            return host == self._server_host or host.endswith(".icloud.com")
+        return parts.scheme == "http" and (host, port) == self._plain_origin
+
+    @staticmethod
+    async def _read(response: aiohttp.ClientResponse) -> str:
+        """The body as text, refusing an answer that is larger than anything reasonable."""
+        too_large = ICloudError("The server sent more data than this integration accepts")
+        if (response.content_length or 0) > MAX_RESPONSE_BYTES:
+            raise too_large
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in response.content.iter_chunked(64 * 1024):
+            size += len(chunk)
+            if size > MAX_RESPONSE_BYTES:
+                raise too_large
+            chunks.append(chunk)
+        return _decode(b"".join(chunks), response.charset)
 
     async def _request(
         self,
@@ -161,10 +302,14 @@ class ICloudClient:
                             raise ICloudError("The server sent a redirect without an address")
                         url = urljoin(url, location)
                         continue
-                    text = await response.text()
                     status, response_headers = response.status, response.headers
-            except (aiohttp.ClientError, TimeoutError) as err:
-                raise ICloudError(f"Cannot reach the calendar server: {err}") from err
+                    text = await self._read(response) if status in ok else ""
+            except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+                # Only the kind of error: its text can hold the whole address, and with it the
+                # account number.
+                raise ICloudError(
+                    f"Cannot reach the calendar server ({type(err).__name__})"
+                ) from err
             if status in ok:
                 return status, response_headers, text
             if status == 401:
@@ -172,9 +317,14 @@ class ICloudClient:
             if status == 403:
                 raise ICloudPermissionError("This account may not change that calendar")
             if status == 404:
-                raise ICloudNotFoundError(f"{method} {url} was not found")
+                raise ICloudNotFoundError(f"{method} answered that it was not found")
             if status in (409, 412):
                 raise ICloudConflictError("The event was changed somewhere else")
+            if status in _BUSY:
+                raise ICloudBusyError(
+                    f"{method} answered {status}: the server asks to wait",
+                    _retry_after(response_headers.get("Retry-After")),
+                )
             raise ICloudError(f"{method} answered {status}")
         raise ICloudError("Too many redirects")
 
@@ -192,11 +342,7 @@ class ICloudClient:
         _, _, text = await self._request(
             "PROPFIND", root_url, body=body, headers={**_XML_HEADERS, "Depth": "0"}
         )
-        principal = None
-        for _href, props in _parse_multistatus(text):
-            node = props.get(_q(NS_D, "current-user-principal"))
-            if node is not None and (href := node.findtext(_q(NS_D, "href"))):
-                principal = urljoin(root_url, href.strip())
+        principal = await _in_background(_href_in, text, root_url, NS_D, "current-user-principal")
         if principal is None:
             raise ICloudError("The server did not tell who the user is")
         body = (
@@ -206,12 +352,11 @@ class ICloudClient:
         _, _, text = await self._request(
             "PROPFIND", principal, body=body, headers={**_XML_HEADERS, "Depth": "0"}
         )
-        for _href, props in _parse_multistatus(text):
-            node = props.get(_q(NS_C, "calendar-home-set"))
-            if node is not None and (href := node.findtext(_q(NS_D, "href"))):
-                self._home = urljoin(principal, href.strip())
-                return self._home
-        raise ICloudError("The server did not tell where the calendars are")
+        home = await _in_background(_href_in, text, principal, NS_C, "calendar-home-set")
+        if home is None:
+            raise ICloudError("The server did not tell where the calendars are")
+        self._home = home
+        return home
 
     async def async_get_calendars(self) -> list[CalendarInfo]:
         """All calendars with events (not reminder lists), including the ones shared with you."""
@@ -225,39 +370,7 @@ class ICloudClient:
         _, _, text = await self._request(
             "PROPFIND", home, body=body, headers={**_XML_HEADERS, "Depth": "1"}
         )
-        calendars: list[CalendarInfo] = []
-        for href, props in _parse_multistatus(text):
-            kind = props.get(_q(NS_D, "resourcetype"))
-            if kind is None or kind.find(_q(NS_C, "calendar")) is None:
-                continue
-            components = props.get(_q(NS_C, "supported-calendar-component-set"))
-            if (
-                components is not None
-                and len(components)
-                and not any(c.get("name") == "VEVENT" for c in components)
-            ):
-                continue
-            name_node = props.get(_q(NS_D, "displayname"))
-            color_node = props.get(_q(NS_IC, "calendar-color"))
-            ctag_node = props.get(_q(NS_CS, "getctag"))
-            privileges = props.get(_q(NS_D, "current-user-privilege-set"))
-            can_write = True
-            if privileges is not None:
-                granted = {child.tag for privilege in privileges for child in privilege}
-                can_write = bool(
-                    granted & {_q(NS_D, "write-content"), _q(NS_D, "write"), _q(NS_D, "all")}
-                )
-            calendars.append(
-                CalendarInfo(
-                    url=urljoin(home, href),
-                    name=((name_node.text or "").strip() if name_node is not None else "")
-                    or "Calendar",
-                    color=_normalise_color(color_node.text if color_node is not None else None),
-                    ctag=(ctag_node.text or "").strip() if ctag_node is not None else None,
-                    can_write=can_write,
-                )
-            )
-        return calendars
+        return await _in_background(_calendars_in, text, home)
 
     # --- events -------------------------------------------------------------------------------
 
@@ -274,20 +387,7 @@ class ICloudClient:
         _, _, text = await self._request(
             "REPORT", calendar_url, body=body, headers={**_XML_HEADERS, "Depth": "1"}
         )
-        resources: list[Resource] = []
-        for href, props in _parse_multistatus(text):
-            data = props.get(_q(NS_C, "calendar-data"))
-            if data is None or not (data.text or "").strip():
-                continue
-            etag_node = props.get(_q(NS_D, "getetag"))
-            resources.append(
-                Resource(
-                    url=urljoin(calendar_url, href),
-                    etag=(etag_node.text or "").strip() if etag_node is not None else "",
-                    ics=data.text or "",
-                )
-            )
-        return resources
+        return await _in_background(_resources_in, text, calendar_url)
 
     async def async_get_resource(self, url: str) -> Resource:
         _, headers, text = await self._request("GET", url, ok=(200,))
@@ -302,8 +402,12 @@ class ICloudClient:
             headers["If-None-Match"] = "*"
         elif etag:
             headers["If-Match"] = etag
+        else:
+            # Without the version mark the server would overwrite whatever is there now.
+            raise ICloudError("Not saved: the version of the event on the server is not known")
         await self._request("PUT", url, body=ics, headers=headers, ok=(200, 201, 204))
 
-    async def async_delete(self, url: str, *, etag: str | None = None) -> None:
+    async def async_delete(self, url: str, *, etag: str | None) -> None:
+        """Delete an event file. Without `etag` whatever is there goes: only for our own new file."""
         headers = {"If-Match": etag} if etag else {}
         await self._request("DELETE", url, headers=headers, ok=(200, 202, 204))

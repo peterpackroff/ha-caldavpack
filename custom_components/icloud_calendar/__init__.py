@@ -32,8 +32,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register the refresh service once for the whole integration."""
 
     async def _refresh(_call: ServiceCall) -> None:
+        # A request, not a refresh: calls that come within a few seconds of each other are
+        # collected into one check, so that the service cannot be used to hammer iCloud.
         for entry in hass.config_entries.async_loaded_entries(DOMAIN):
-            await entry.runtime_data.async_refresh()
+            await entry.runtime_data.async_request_refresh()
 
     hass.services.async_register(DOMAIN, SERVICE_REFRESH, _refresh)
     return True
@@ -49,13 +51,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ICloudConfigEntry) -> bo
     coordinator = ICloudCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
+    # No update listener: the options flow and the new-password flow reload the entry
+    # themselves, and a listener on top of that would reload it a second time.
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    entry.async_on_unload(entry.add_update_listener(_options_changed))
     return True
-
-
-async def _options_changed(hass: HomeAssistant, entry: ICloudConfigEntry) -> None:
-    hass.config_entries.async_schedule_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ICloudConfigEntry) -> bool:
