@@ -74,6 +74,12 @@ Configure → **Check interval and calendars**:
 - **Calendars to show**: lad stå tomt for alle.
 
 Service `icloud_calendar.refresh` henter ændringer med det samme.
+Kald, der kommer inden for 10 sekunder af hinanden, samles til ét tjek.
+
+## Hvis en kalender står som «unavailable»
+
+Så kunne den ikke læses fra iCloud ved sidste tjek. De andre kalendere virker stadig.
+Den kommer tilbage af sig selv, når iCloud svarer igen. Beder iCloud om en pause, eller bliver fejlene ved, går der længere mellem tjekkene.
 
 ## Hvis iCloud afviser koden
 

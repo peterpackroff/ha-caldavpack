@@ -11,9 +11,10 @@ from homeassistant.config_entries import (
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlow,
+    OptionsFlowWithReload,
 )
 from homeassistant.core import callback
-from homeassistant.helpers import selector
+from homeassistant.helpers import selector, translation
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .client import ICloudAuthError, ICloudClient, ICloudError
@@ -154,8 +155,12 @@ def _rgb_to_hex(value: list[int]) -> str:
     return "#{:02X}{:02X}{:02X}".format(*(int(v) for v in value))
 
 
-class ICloudCalendarOptionsFlow(OptionsFlow):
-    """Check interval and calendars to show, and what each calendar is (person or category)."""
+class ICloudCalendarOptionsFlow(OptionsFlowWithReload):
+    """Check interval and calendars to show, and what each calendar is (person or category).
+
+    Saving reloads the entry (that is what OptionsFlowWithReload does), so that the new
+    interval, calendars and profiles take effect.
+    """
 
     def __init__(self) -> None:
         self._options: dict[str, Any] | None = None
@@ -184,7 +189,9 @@ class ICloudCalendarOptionsFlow(OptionsFlow):
         if user_input is not None:
             options = self._working
             options[CONF_SCAN_INTERVAL] = int(user_input[CONF_SCAN_INTERVAL])
-            options[CONF_CALENDARS] = user_input.get(CONF_CALENDARS, [])
+            if self._calendars():
+                options[CONF_CALENDARS] = user_input.get(CONF_CALENDARS, [])
+            # Else the calendars are not loaded and the form could not ask: the choice stays.
             return self.async_create_entry(data=options)
         fields: dict[Any, Any] = {probatio.Required(CONF_SCAN_INTERVAL): _interval()}
         if calendars := self._calendars():
@@ -214,19 +221,25 @@ class ICloudCalendarOptionsFlow(OptionsFlow):
             self._calendar = key
             return await self.async_step_profile()
         profiles = self._working.get(CONF_PROFILES, {})
+        # "Person" or "Category" as the rest of the form names them, in the language Home
+        # Assistant is set to.
+        kinds = await translation.async_get_translations(
+            self.hass, self.hass.config.language, "selector", [DOMAIN]
+        )
+
+        def label(info: Any) -> str:
+            if info.key not in profiles:
+                return info.name
+            kind = profiles[info.key][PROFILE_KIND]
+            key = f"component.{DOMAIN}.selector.calendar_kind.options.{kind}"
+            return f"{info.name} ({kinds.get(key, kind)})"
+
         schema = probatio.Schema(
             {
                 probatio.Optional(CONF_CALENDAR_PICK): selector.SelectSelector(
                     selector.SelectSelectorConfig(
                         options=[
-                            selector.SelectOptionDict(
-                                value=info.key,
-                                label=(
-                                    f"{info.name} ({profiles[info.key][PROFILE_KIND]})"
-                                    if info.key in profiles
-                                    else info.name
-                                ),
-                            )
+                            selector.SelectOptionDict(value=info.key, label=label(info))
                             for info in self._calendars()
                         ],
                         mode=selector.SelectSelectorMode.DROPDOWN,

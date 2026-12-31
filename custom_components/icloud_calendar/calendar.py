@@ -65,7 +65,8 @@ class ICloudCalendarEntity(CoordinatorEntity[ICloudCoordinator], CalendarEntity)
 
     @property
     def available(self) -> bool:
-        return self._state is not None and super().available
+        state = self._state
+        return state is not None and not state.failed and super().available
 
     @property
     def name(self) -> str | None:

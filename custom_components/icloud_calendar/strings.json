@@ -57,7 +57,7 @@
       },
       "profiles": {
         "title": "Calendar profiles",
-        "description": "A profile tells Home Assistant and your dashboard what a calendar is, for example a person or a category.\n\n1. Pick a calendar below and press **Submit**. Then you fill in its profile.\n2. Repeat for each calendar you want to set up. Calendars that are already set up show their type in brackets, for example *Ellen (person)*.\n3. When you are done, leave the calendar empty and press **Submit**. That saves everything.",
+        "description": "A profile tells Home Assistant and your dashboard what a calendar is, for example a person or a category.\n\n1. Pick a calendar below and press **Submit**. Then you fill in its profile.\n2. Repeat for each calendar you want to set up. Calendars that are already set up show their type in brackets, for example *Ellen (Person)*.\n3. When you are done, leave the calendar empty and press **Submit**. That saves everything.",
         "data": {
           "calendar": "Calendar"
         },
@@ -101,10 +101,37 @@
   "services": {
     "refresh": {
       "name": "Refresh",
-      "description": "Checks iCloud now instead of waiting for the next check."
+      "description": "Checks iCloud now instead of waiting for the next check. Calls that come within 10 seconds of each other are collected into one check."
     }
   },
   "exceptions": {
+    "not_available": {
+      "message": "The calendar is not available right now."
+    },
+    "read_only": {
+      "message": "This calendar is shared with you as read-only and cannot be changed."
+    },
+    "changed_elsewhere": {
+      "message": "The event was changed on another device. It has been reloaded: try again."
+    },
+    "event_gone": {
+      "message": "The event no longer exists."
+    },
+    "refused": {
+      "message": "iCloud refused the change: you may only read this calendar."
+    },
+    "could_not_save": {
+      "message": "iCloud could not save the change. Try again in a moment."
+    },
+    "not_found": {
+      "message": "The event was not found. Reload the calendar and try again."
+    },
+    "cannot_change": {
+      "message": "The event could not be changed: it holds something that CalDavPack does not understand."
+    },
+    "no_version": {
+      "message": "The event could not be saved safely: iCloud did not say which version of it there is now. Try again in a moment."
+    },
     "split_half_saved": {
       "message": "The change was only partly saved, so the events from this date on may now appear twice. Nothing was lost. Check the calendar: if they appear twice, delete the old ones from this date on (\"This and all future events\")."
     }

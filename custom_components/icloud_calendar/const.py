@@ -32,4 +32,9 @@ HISTORY_DAYS = 730
 # How far ahead the "next event" state of every calendar looks.
 UPCOMING_DAYS = 45
 
+# An answer from the server that is larger than this is refused instead of read into memory.
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+# The longest wait before the next check, whether iCloud asks for it or errors keep coming.
+MAX_RETRY_AFTER = 3600
+
 SERVICE_REFRESH = "refresh"
