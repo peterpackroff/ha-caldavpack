@@ -23,6 +23,7 @@ class FakeCalendar:
     components: tuple[str, ...] = ("VEVENT",)
     ctag: int = 1
     events: dict[str, tuple[str, str]] = field(default_factory=dict)  # file -> (etag, ics)
+    changes: list[tuple[int, str]] = field(default_factory=list)  # (ctag after, file)
 
     @property
     def path(self) -> str:
@@ -50,6 +51,9 @@ class FakeICloud:
         self.etags = True  # False: no version marks at all
         self.slashes = True  # False: calendar addresses come without the slash at the end
         self.garbled = False  # True: event files are sent with bytes that are not text
+        self.full_reads = 0  # whole calendars downloaded
+        self.syncs = 0  # "what has changed?" asked
+        self.fetched: list[str] = []  # single files downloaded after that
         self._faults: list[tuple[str, str | None, bool, int, bool, dict[str, str]]] = []
         self._holds: dict[str, tuple[asyncio.Event, asyncio.Event]] = {}
         self._etag = 0
@@ -68,12 +72,23 @@ class FakeICloud:
         calendar = self.calendars[slug]
         self._etag += 1
         calendar.events[f"{uid}.ics"] = (f'"{self._etag}"', ics)
-        calendar.ctag += 1
+        self._changed(calendar, f"{uid}.ics")
 
     def remove(self, slug: str, uid: str) -> None:
         calendar = self.calendars[slug]
         calendar.events.pop(f"{uid}.ics", None)
+        self._changed(calendar, f"{uid}.ics")
+
+    @staticmethod
+    def _changed(calendar: FakeCalendar, filename: str) -> None:
         calendar.ctag += 1
+        calendar.changes.append((calendar.ctag, filename))
+
+    def forget_marks(self) -> None:
+        """As when a server no longer knows where an old list of changes left off."""
+        for calendar in self.calendars.values():
+            calendar.changes.clear()
+            calendar.ctag += 100
 
     def ics(self, slug: str, uid: str) -> str:
         return self.calendars[slug].events[f"{uid}.ics"][1]
@@ -164,7 +179,10 @@ class FakeICloud:
             name = path.rstrip("/").rsplit("/", 1)[-1]
             if fault := self._fault(method, name):
                 return fault[0]
-            response = self._propfind(request) if method == "PROPFIND" else self._report(path)
+            if method == "PROPFIND":
+                response = self._propfind(request)
+            else:
+                response = self._report(path, (await request.read()).decode())
             if method in self._holds:
                 arrived, release = self._holds.pop(method)
                 arrived.set()
@@ -206,11 +224,11 @@ class FakeICloud:
                 if existing is None:
                     return web.Response(status=404)
                 del calendar.events[filename]
-                calendar.ctag += 1
+                self._changed(calendar, filename)
                 return fault[0] if fault else web.Response(status=204)
             self._etag += 1
             calendar.events[filename] = (f'"{self._etag}"', (await request.read()).decode())
-            calendar.ctag += 1
+            self._changed(calendar, filename)
             if fault:
                 return fault[0]
             return web.Response(
@@ -248,23 +266,53 @@ class FakeICloud:
             f"<d:displayname>{escape(calendar.name)}</d:displayname>"
             f"<ic:calendar-color>{calendar.color}</ic:calendar-color>"
             f"<cs:getctag>ctag-{calendar.ctag}</cs:getctag>"
+            f"<d:sync-token>token-{calendar.ctag}</d:sync-token>"
             f"<c:supported-calendar-component-set>{components}</c:supported-calendar-component-set>"
             f"<d:current-user-privilege-set>{privileges}</d:current-user-privilege-set>"
             "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
         )
 
-    def _report(self, path: str) -> web.Response:
+    def _report(self, path: str, body: str) -> web.Response:
         calendar = next(
             (c for c in self.calendars.values() if c.path.rstrip("/") == path.rstrip("/")), None
         )
         if calendar is None:
             return web.Response(status=404)
         marks = self.etags and self.etags_in_lists
+        if "sync-collection" in body:
+            self.syncs += 1
+            return self._changes(calendar, body)
+        if "calendar-multiget" in body:
+            wanted = {
+                href.rsplit("/", 1)[-1] for href in re.findall(r"<d:href>([^<]+)</d:href>", body)
+            }
+            self.fetched += sorted(wanted)
+        else:
+            self.full_reads += 1
+            wanted = set(calendar.events)
         rows = "".join(
             f"<d:response><d:href>{calendar.path}{name}</d:href><d:propstat><d:prop>"
             + (f"<d:getetag>{etag}</d:getetag>" if marks else "")
             + f"<c:calendar-data>{escape(text)}</c:calendar-data>"
             "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
             for name, (etag, text) in sorted(calendar.events.items())
+            if name in wanted
         )
         return self._xml(rows)
+
+    def _changes(self, calendar: FakeCalendar, body: str) -> web.Response:
+        since = int(re.search(r"<d:sync-token>token-(\d+)</d:sync-token>", body).group(1))
+        known = calendar.changes[0][0] - 1 if calendar.changes else calendar.ctag
+        if since < known:
+            return web.Response(status=403)
+        rows = ""
+        for name in sorted({name for mark, name in calendar.changes if mark > since}):
+            rows += f"<d:response><d:href>{calendar.path}{name}</d:href>"
+            if name in calendar.events:
+                rows += (
+                    f"<d:propstat><d:prop><d:getetag>{calendar.events[name][0]}</d:getetag></d:prop>"
+                    "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+                )
+            else:
+                rows += "<d:status>HTTP/1.1 404 Not Found</d:status></d:response>"
+        return self._xml(f"{rows}<d:sync-token>token-{calendar.ctag}</d:sync-token>")
