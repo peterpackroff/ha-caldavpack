@@ -29,6 +29,9 @@ MAX_SCAN_INTERVAL = 3600
 
 # Events older than this are not downloaded (long-running series are still found).
 HISTORY_DAYS = 730
+# Between full reads only what has changed is fetched. Once a day everything is read again, so
+# that old events drop out and nothing can stay wrong for longer than that.
+FULL_READ_SECONDS = 24 * 3600
 # How far ahead the "next event" state of every calendar looks.
 UPCOMING_DAYS = 45
 

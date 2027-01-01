@@ -13,6 +13,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree as ET
+from xml.sax.saxutils import escape
 
 import aiohttp
 
@@ -32,6 +33,8 @@ _COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
 _REDIRECTS = (301, 302, 307, 308)
 _BUSY = (429, 503)
 _THIS_MACHINE = ("127.0.0.1", "localhost", "::1")
+_MULTIGET_BATCH = 100  # event files asked for in one request
+_MAX_PAGES = 100  # a list of changes that never ends is not followed for ever
 
 
 class ICloudError(Exception):
@@ -75,6 +78,7 @@ class CalendarInfo:
     color: str | None
     ctag: str | None
     can_write: bool
+    sync_token: str | None = None  # where a later "what has changed?" starts from
 
     @property
     def key(self) -> str:
@@ -175,6 +179,7 @@ def _calendars_in(text: str, home: str) -> list[CalendarInfo]:
             can_write = bool(
                 granted & {_q(NS_D, "write-content"), _q(NS_D, "write"), _q(NS_D, "all")}
             )
+        token_node = props.get(_q(NS_D, "sync-token"))
         calendars.append(
             CalendarInfo(
                 url=urljoin(home, href),
@@ -183,6 +188,9 @@ def _calendars_in(text: str, home: str) -> list[CalendarInfo]:
                 color=_normalise_color(color_node.text if color_node is not None else None),
                 ctag=(ctag_node.text or "").strip() if ctag_node is not None else None,
                 can_write=can_write,
+                sync_token=(
+                    (token_node.text or "").strip() or None if token_node is not None else None
+                ),
             )
         )
     return calendars
@@ -204,6 +212,31 @@ def _resources_in(text: str, calendar_url: str) -> list[Resource]:
             )
         )
     return resources
+
+
+def _changes_in(text: str, calendar_url: str) -> tuple[list[str], list[str], str, bool]:
+    """A sync-collection answer: changed files, removed files, the new mark, and if more follows."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as err:
+        raise ICloudError("The server sent something that is not valid XML") from err
+    token = (root.findtext(_q(NS_D, "sync-token")) or "").strip()
+    if not token:
+        raise ICloudError("The server did not say where the next list of changes starts")
+    own = urlsplit(calendar_url).path.rstrip("/")
+    changed: list[str] = []
+    removed: list[str] = []
+    more = False
+    for response in root.findall(_q(NS_D, "response")):
+        url = urljoin(calendar_url, (response.findtext(_q(NS_D, "href")) or "").strip())
+        status = (response.findtext(_q(NS_D, "status")) or "").split()
+        if urlsplit(url).path.rstrip("/") == own:
+            more = more or "507" in status  # the list is cut off: ask again from the mark
+        elif "404" in status:
+            removed.append(url)
+        else:
+            changed.append(url)
+    return changed, removed, token, more
 
 
 async def _in_background[T](function: Callable[..., T], *args: Any) -> T:
@@ -364,7 +397,7 @@ class ICloudClient:
         body = (
             f"{_XML_HEAD}<d:propfind {_NAMESPACES}><d:prop>"
             "<d:resourcetype/><d:displayname/><ic:calendar-color/><cs:getctag/>"
-            "<c:supported-calendar-component-set/><d:current-user-privilege-set/>"
+            "<c:supported-calendar-component-set/><d:current-user-privilege-set/><d:sync-token/>"
             "</d:prop></d:propfind>"
         )
         _, _, text = await self._request(
@@ -388,6 +421,49 @@ class ICloudClient:
             "REPORT", calendar_url, body=body, headers={**_XML_HEADERS, "Depth": "1"}
         )
         return await _in_background(_resources_in, text, calendar_url)
+
+    async def async_get_changes(
+        self, calendar_url: str, token: str
+    ) -> tuple[list[str], list[str], str]:
+        """Which event files have changed or gone since `token`, and the mark for next time."""
+        changed: dict[str, bool] = {}  # url -> still there; the last word about a file counts
+        for _ in range(_MAX_PAGES):
+            body = (
+                f"{_XML_HEAD}<d:sync-collection {_NAMESPACES}>"
+                f"<d:sync-token>{escape(token)}</d:sync-token><d:sync-level>1</d:sync-level>"
+                "<d:prop><d:getetag/></d:prop></d:sync-collection>"
+            )
+            _, _, text = await self._request(
+                "REPORT", calendar_url, body=body, headers={**_XML_HEADERS, "Depth": "0"}
+            )
+            there, gone, token, more = await _in_background(_changes_in, text, calendar_url)
+            changed.update(dict.fromkeys(there, True))
+            changed.update(dict.fromkeys(gone, False))
+            if not more:
+                return (
+                    [url for url, present in changed.items() if present],
+                    [url for url, present in changed.items() if not present],
+                    token,
+                )
+        raise ICloudError("The list of changes does not end")
+
+    async def async_get_listed(self, calendar_url: str, urls: list[str]) -> list[Resource]:
+        """Download just these event files of a calendar."""
+        resources: list[Resource] = []
+        for first in range(0, len(urls), _MULTIGET_BATCH):
+            hrefs = "".join(
+                f"<d:href>{escape(urlsplit(url).path)}</d:href>"
+                for url in urls[first : first + _MULTIGET_BATCH]
+            )
+            body = (
+                f"{_XML_HEAD}<c:calendar-multiget {_NAMESPACES}><d:prop><d:getetag/>"
+                f"<c:calendar-data/></d:prop>{hrefs}</c:calendar-multiget>"
+            )
+            _, _, text = await self._request(
+                "REPORT", calendar_url, body=body, headers={**_XML_HEADERS, "Depth": "1"}
+            )
+            resources += await _in_background(_resources_in, text, calendar_url)
+        return resources
 
     async def async_get_resource(self, url: str) -> Resource:
         _, headers, text = await self._request("GET", url, ok=(200,))

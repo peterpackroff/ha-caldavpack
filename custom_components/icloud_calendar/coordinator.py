@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from homeassistant.components.calendar import CalendarEvent
 from homeassistant.config_entries import ConfigEntry
@@ -34,6 +36,7 @@ from .const import (
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    FULL_READ_SECONDS,
     MAX_RETRY_AFTER,
     UPCOMING_DAYS,
 )
@@ -76,6 +79,8 @@ class CalendarState:
     uids: dict[str, str]
     upcoming: list[CalendarEvent]
     failed: bool = False  # the last attempt to read it did not work: shown as unavailable
+    sync_token: str | None = None  # the copy holds everything up to this mark
+    read_at: float = 0.0  # when everything was last read (time.monotonic)
 
 
 def _parse_resources(
@@ -92,6 +97,27 @@ def _parse_resources(
         parsed[resource.url] = calendar
         uids[uid] = resource.url
     return by_url, parsed, uids
+
+
+def _path(url: str) -> str:
+    """A file's address in a form that compares equal however the server happens to write it."""
+    return unquote(urlsplit(url).path)
+
+
+def _merged(
+    old: CalendarState, changed: list[Resource], removed: list[str]
+) -> tuple[dict[str, Resource], dict[str, Calendar], dict[str, str]]:
+    """The copy of a calendar with only the changed files read again."""
+    resources, parsed, uids = _parse_resources(changed)
+    replaced = {_path(url) for url in removed} | {_path(resource.url) for resource in changed}
+    for url, calendar in old.parsed.items():
+        uid = ics.calendar_uid(calendar)
+        if _path(url) in replaced or uid in uids:
+            continue
+        resources[url] = old.resources[url]
+        parsed[url] = calendar
+        uids[uid] = url
+    return resources, parsed, uids
 
 
 def compute_upcoming(parsed: dict[str, Calendar]) -> list[CalendarEvent]:
@@ -156,6 +182,8 @@ class ICloudCoordinator(DataUpdateCoordinator[dict[str, CalendarState]]):
         # finish after it and bring the old events (and their old version marks) back.
         self._lock = asyncio.Lock()
         self._failures = 0
+        # calendars that could not be read: how often in a row, and when to try again
+        self._unread: dict[str, tuple[int, float]] = {}
 
     # --- reading ------------------------------------------------------------------------------
 
@@ -192,6 +220,13 @@ class ICloudCoordinator(DataUpdateCoordinator[dict[str, CalendarState]]):
             if old is not None and not old.failed and info.ctag and old.info.ctag == info.ctag:
                 result[info.key] = dataclasses.replace(old, info=info)
                 continue
+            if old is not None and old.failed and time.monotonic() < self._unread_until(info.key):
+                result[info.key] = dataclasses.replace(old, info=info)
+                continue
+            if (changed := await self._changed(old, info)) is not None:
+                result[info.key] = changed
+                continue
+            read_at = time.monotonic()
             try:
                 resources = await self.client.async_get_resources(info.url)
             except ICloudAuthError as err:
@@ -206,6 +241,7 @@ class ICloudCoordinator(DataUpdateCoordinator[dict[str, CalendarState]]):
                     _LOGGER.warning(
                         "Could not read one of the calendars; it is unavailable for now: %s", err
                     )
+                self._could_not_read(info.key)
                 result[info.key] = (
                     dataclasses.replace(old, info=info, failed=True)
                     if old is not None
@@ -215,11 +251,60 @@ class ICloudCoordinator(DataUpdateCoordinator[dict[str, CalendarState]]):
             by_url, parsed, uids = await self.hass.async_add_executor_job(
                 _parse_resources, resources
             )
-            result[info.key] = CalendarState(info, by_url, parsed, uids, [])
+            self._unread.pop(info.key, None)
+            result[info.key] = CalendarState(
+                info, by_url, parsed, uids, [], sync_token=info.sync_token, read_at=read_at
+            )
         # What is "next" changes with the clock even when nothing on the server did.
         for state in result.values():
             state.upcoming = await self.hass.async_add_executor_job(compute_upcoming, state.parsed)
         return result
+
+    def _unread_until(self, key: str) -> float:
+        return self._unread.get(key, (0, 0.0))[1]
+
+    def _could_not_read(self, key: str) -> None:
+        """The first time it is tried again at the next check, then with longer and longer pauses."""
+        times = self._unread.get(key, (0, 0.0))[0] + 1
+        wait = 0.0
+        if times > 1 and self.update_interval:
+            wait = self.update_interval.total_seconds() * 2 ** min(times - 1, 10)
+        self._unread[key] = (times, time.monotonic() + min(wait, MAX_RETRY_AFTER))
+
+    async def _changed(self, old: CalendarState | None, info: CalendarInfo) -> CalendarState | None:
+        """The calendar brought up to date with only what changed; None to read all of it."""
+        if (
+            old is None
+            or old.failed
+            or not old.sync_token
+            or time.monotonic() - old.read_at >= FULL_READ_SECONDS
+        ):
+            return None
+        try:
+            there, removed, token = await self.client.async_get_changes(info.url, old.sync_token)
+            files = await self.client.async_get_listed(info.url, there) if there else []
+        except ICloudAuthError as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except ICloudError as err:
+            if getattr(err, "retry_after", None) is not None:
+                raise _update_failed(err) from err
+            # a mark the server no longer knows, among other things
+            _LOGGER.debug("Could not fetch only the changes, reading everything: %s", err)
+            return None
+        if {_path(url) for url in there} - {_path(resource.url) for resource in files}:
+            return None
+        resources, parsed, uids = await self.hass.async_add_executor_job(
+            _merged, old, files, removed
+        )
+        return dataclasses.replace(
+            old,
+            info=info,
+            resources=resources,
+            parsed=parsed,
+            uids=uids,
+            upcoming=[],
+            sync_token=token,
+        )
 
     async def async_events_between(self, key: str, start: Any, end: Any) -> list[CalendarEvent]:
         """Every occurrence in [start, end) of one calendar, expanded from the local copy."""
@@ -303,7 +388,7 @@ class ICloudCoordinator(DataUpdateCoordinator[dict[str, CalendarState]]):
 
         The saved files are read back for their new version marks. If that fails the change is
         saved all the same, so it is no error (a second try would make the event twice): what
-        was sent is kept without a mark, and the next check downloads the calendar again.
+        was sent is kept without a mark, and the next check fetches it (the server counts it as changed).
         """
         state = self.data[key]
         resources = dict(state.resources)
@@ -319,9 +404,11 @@ class ICloudCoordinator(DataUpdateCoordinator[dict[str, CalendarState]]):
             _parse_resources, list(resources.values())
         )
         # The server's own change counter moved too; forget ours so that the next check
-        # downloads the calendar again and also picks up edits from other devices.
+        # asks what has changed and also picks up edits from other devices.
         info = dataclasses.replace(state.info, ctag=None)
-        new_state = CalendarState(info, by_url, parsed, uids, [])
+        new_state = dataclasses.replace(
+            state, info=info, resources=by_url, parsed=parsed, uids=uids, upcoming=[]
+        )
         new_state.upcoming = await self.hass.async_add_executor_job(compute_upcoming, parsed)
         self.async_set_updated_data({**self.data, key: new_state})
 

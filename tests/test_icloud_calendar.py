@@ -375,7 +375,8 @@ class ReadingTests(HaCase):
             "party",
             wrap(vevent("party", "Fest", f"DTSTART;{CPH}:20270320T180000", "DURATION:PT5H")),
         )
-        self.server.fail("REPORT", "ellen")
+        self.server.fail("REPORT", "ellen")  # the list of changes
+        self.server.fail("REPORT", "ellen")  # and then the whole calendar
         await entry.runtime_data.async_refresh()
         self.assertEqual(self.hass.states.get("calendar.ellen").state, "unavailable")
         self.assertTrue(entry.runtime_data.last_update_success, "the other calendars are fine")
@@ -465,6 +466,55 @@ class ReadingTests(HaCase):
         self.server.remove("ellen", "party")
         await coordinator.async_refresh()
         self.assertNotIn("Fest", [e.summary for e in await self.events("calendar.ellen")])
+
+    async def test_only_the_changed_events_are_fetched_again(self):
+        await self.ready()
+        checks = self.entry.runtime_data
+        full = self.server.full_reads
+        before = self.titles(await self.events("calendar.ellen"))
+        self.server.put("ellen", "party", wrap(vevent("party", "Fest", "DTSTART:20270320T180000Z")))
+        await checks.async_refresh()
+        self.assertEqual(self.server.full_reads, full, "no calendar is downloaded as a whole")
+        self.assertEqual(self.server.fetched, ["party.ics"])
+        after = self.titles(await self.events("calendar.ellen"))
+        self.assertEqual([t for _, t in after if t != "Fest"], [t for _, t in before])
+        self.server.remove("ellen", "party")
+        await checks.async_refresh()
+        self.assertEqual(self.titles(await self.events("calendar.ellen")), before)
+        self.assertEqual((self.server.full_reads, self.server.fetched), (full, ["party.ics"]))
+
+    async def test_a_forgotten_mark_and_an_old_copy_are_read_in_full(self):
+        await self.ready()
+        checks = self.entry.runtime_data
+        self.server.forget_marks()
+        self.server.put("ellen", "party", wrap(vevent("party", "Fest", "DTSTART:20270320T180000Z")))
+        full = self.server.full_reads
+        await checks.async_refresh()
+        self.assertGreater(self.server.full_reads, full)
+        self.assertIn("Fest", [e.summary for e in await self.events("calendar.ellen")])
+        full, syncs = self.server.full_reads, self.server.syncs
+        self.server.remove("ellen", "party")
+        with patch.object(coordinator, "FULL_READ_SECONDS", 0):
+            await checks.async_refresh()
+        self.assertEqual((self.server.full_reads, self.server.syncs), (full + 1, syncs))
+
+    async def test_a_calendar_that_keeps_failing_is_asked_less_often(self):
+        await self.ready()
+        checks = self.entry.runtime_data
+        self.server.put("ellen", "party", wrap(vevent("party", "Fest", "DTSTART:20270320T180000Z")))
+        with self.assertLogs(coordinator._LOGGER, "WARNING"):
+            self.server.fail("REPORT", "ellen")  # the list of changes
+            self.server.fail("REPORT", "ellen")  # and then the whole calendar
+            await checks.async_refresh()
+            self.server.fail("REPORT", "ellen")  # tried again at the very next check
+            await checks.async_refresh()
+        asked = self.server.count("REPORT")
+        await checks.async_refresh()
+        self.assertEqual(self.server.count("REPORT"), asked, "not before the pause is over")
+        checks._unread = {key: (times, 0.0) for key, (times, _) in checks._unread.items()}
+        await checks.async_refresh()
+        self.assertIn("Fest", [e.summary for e in await self.events("calendar.ellen")])
+        self.assertEqual(checks._unread, {})
 
 
 class CreatingTests(HaCase):
@@ -1298,6 +1348,22 @@ class IcsUnitTests(unittest.TestCase):
         for value in (date(2027, 3, 9), datetime(2027, 3, 9, 15, 0, tzinfo=UTC)):
             self.assertEqual(ics.parse_recurrence_id(ics.format_recurrence_id(value)), value)
         self.assertEqual(ics.format_recurrence_id(at(9, 16)), "20270309T150000Z")
+
+    def test_a_series_without_a_time_zone_ends_without_one_too(self):
+        calendar = ics.parse(
+            wrap(
+                vevent(
+                    "a",
+                    "Hold",
+                    "DTSTART:20270301T100000",
+                    "DTEND:20270301T110000",
+                    "RRULE:FREQ=DAILY",
+                )
+            )
+        )
+        ics.delete_event(calendar, ics.format_recurrence_id(at(4, 10)), "THISANDFUTURE")
+        self.assertIn("UNTIL=20270304T095959\r\n", ics.serialise(calendar))
+        self.assertEqual(len(ics.occurrences(calendar, *MARCH)), 3)
 
     def test_a_broken_file_is_skipped(self):
         self.assertIsNone(ics.parse("this is not a calendar"))

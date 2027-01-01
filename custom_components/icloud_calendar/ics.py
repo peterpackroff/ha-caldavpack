@@ -461,11 +461,17 @@ def _is_series(master: Event | None) -> bool:
     return master is not None and bool(master.get("rrule") or master.get("rdate"))
 
 
-def _until_before(rid: Moment) -> Moment:
-    """The last moment a series that stops before `rid` may still have an occurrence on."""
+def _until_before(rid: Moment, start: Moment) -> Moment:
+    """The last moment a series that stops before `rid` may still have an occurrence on.
+
+    It is written the way the series' own start is: without a time zone when that has none.
+    """
     if _is_date(rid):
         return rid - timedelta(days=1)
-    return _as_utc(rid) - timedelta(seconds=1)  # type: ignore[arg-type]
+    last = _as_utc(rid) - timedelta(seconds=1)  # type: ignore[arg-type]
+    if not _is_date(start) and start.tzinfo is None:  # type: ignore[union-attr]
+        return last.astimezone(dt_util.get_default_time_zone()).replace(tzinfo=None)
+    return last
 
 
 def _truncate(calendar: Calendar, master: Event, overrides: list[Event], rid: Moment) -> None:
@@ -474,7 +480,7 @@ def _truncate(calendar: Calendar, master: Event, overrides: list[Event], rid: Mo
     rule = rule[0] if isinstance(rule, list) else rule
     if rule is not None:
         rule.pop("COUNT", None)
-        rule["UNTIL"] = [_until_before(rid)]
+        rule["UNTIL"] = [_until_before(rid, master.decoded("dtstart"))]
         master.pop("rrule", None)
         master.add("rrule", rule)
     for override in overrides:
@@ -703,7 +709,7 @@ def _remaining_count(master: Event, rid: Moment) -> int | None:
     probe_rule = probe_master.get("rrule")
     probe_rule = probe_rule[0] if isinstance(probe_rule, list) else probe_rule
     probe_rule.pop("COUNT", None)
-    probe_rule["UNTIL"] = [_until_before(rid)]
+    probe_rule["UNTIL"] = [_until_before(rid, master.decoded("dtstart"))]
     probe_master.pop("rrule", None)
     probe_master.add("rrule", probe_rule)
     probe.add_component(probe_master)
